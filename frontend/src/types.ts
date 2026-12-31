@@ -154,10 +154,13 @@ export interface GamePatch {
 export interface Settings {
   threads: number;
   hash_mb: number;
-  preset: "fast" | "balanced" | "deep";
+  preset: "auto" | "quick" | "fast" | "balanced" | "deep";
   custom_depth: number;
   engine_path: string;
-  board_theme: "green" | "walnut" | "slate";
+  board_theme: string;
+  piece_set: string;
+  board_light_color: string;
+  board_dark_color: string;
   sound_enabled: boolean;
   my_usernames: string[];
   lichess_token?: string;
@@ -197,6 +200,12 @@ export interface RemoteGamePreview {
   black_elo: number | null;
   result: string;
   date: string;
+  played_at?: string | null;
+  event?: string | null;
+  site?: string | null;
+  round?: string | null;
+  termination?: string | null;
+  environment?: "online" | "otb";
   time_control: string;
   time_class: string;
   eco: string | null;
@@ -326,11 +335,27 @@ export interface InsightsResponse {
   blunder_drills: BlunderDrill[];
 }
 
+export interface LibraryStats {
+  total: number;
+  analyzed: number;
+  pending: number;
+  wins: number;
+  draws: number;
+  losses: number;
+  win_rate: number;
+  avg_accuracy: number | null;
+  avg_fide: number | null;
+  total_brilliants: number;
+  total_blunders: number;
+  player_scoped: boolean;
+}
+
 export interface PaginatedGamesResponse {
   items: GameRecord[];
   total: number;
   limit: number;
   offset: number;
+  stats?: LibraryStats;
 }
 
 export interface LibraryQueryParams {
@@ -365,6 +390,7 @@ export interface ImportJob {
   fetched: number;
   imported: number;
   skipped_duplicates: number;
+  filtered_out?: number;
   current_label: string;
   error: string | null;
   created_at: string;

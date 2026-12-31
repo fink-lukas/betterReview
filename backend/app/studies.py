@@ -95,16 +95,29 @@ def record_study_review(
             "SELECT * FROM puzzle_progress WHERE game_id = ? AND ply = ?",
             (game_id, ply),
         ).fetchone()
-        if existing:
+        prior = existing
+        if prior is None and card_type == "opening" and position_key:
+            prior = conn.execute(
+                "SELECT * FROM puzzle_progress WHERE card_type = 'opening' AND position_key = ? "
+                "ORDER BY COALESCE(last_attempted_at, '') DESC LIMIT 1",
+                (position_key,),
+            ).fetchone()
+        if prior is not None:
             upd = compute_sm2_update(
-                ease_factor=existing["ease_factor"],
-                interval_days=existing["interval_days"],
-                repetitions=existing["repetitions"],
-                lapses=existing["lapses"],
+                ease_factor=prior["ease_factor"],
+                interval_days=prior["interval_days"],
+                repetitions=prior["repetitions"],
+                lapses=prior["lapses"],
                 outcome=norm_outcome,
             )
-            attempts = int(existing["attempts"]) + 1
-            solved_val = max(int(existing["solved"]), upd["solved"]) if norm_outcome != "fail" else upd["solved"]
+            attempts = int(prior["attempts"]) + 1
+            solved_val = max(int(prior["solved"]), upd["solved"]) if norm_outcome != "fail" else upd["solved"]
+        else:
+            upd = compute_sm2_update(outcome=norm_outcome)
+            attempts = 1
+            solved_val = upd["solved"]
+
+        if existing is not None:
             conn.execute(
                 """
                 UPDATE puzzle_progress SET
@@ -129,9 +142,6 @@ def record_study_review(
                 ),
             )
         else:
-            upd = compute_sm2_update(outcome=norm_outcome)
-            attempts = 1
-            solved_val = upd["solved"]
             conn.execute(
                 """
                 INSERT INTO puzzle_progress (
@@ -153,6 +163,28 @@ def record_study_review(
                     upd["repetitions"],
                     upd["lapses"],
                     upd["next_review_at"],
+                ),
+            )
+
+        if card_type == "opening" and position_key:
+            conn.execute(
+                """
+                UPDATE puzzle_progress SET
+                    solved = ?, attempts = ?,
+                    ease_factor = ?, interval_days = ?, repetitions = ?, lapses = ?,
+                    last_attempted_at = ?, next_review_at = ?
+                WHERE card_type = 'opening' AND position_key = ?
+                """,
+                (
+                    solved_val,
+                    attempts,
+                    upd["ease_factor"],
+                    upd["interval_days"],
+                    upd["repetitions"],
+                    upd["lapses"],
+                    upd["last_attempted_at"],
+                    upd["next_review_at"],
+                    position_key,
                 ),
             )
     return {
@@ -182,19 +214,25 @@ def _build_opening_line(
     except ValueError:
         return steps
 
+    all_lines: list[list[str]] = []
     pv_ucis: list[str] = []
     if pv_json_before:
         try:
-            lines = json.loads(pv_json_before)
-            if lines and lines[0].get("uci_line"):
-                pv_ucis = list(lines[0]["uci_line"])
+            parsed_lines = json.loads(pv_json_before)
+            if isinstance(parsed_lines, list):
+                for ln in parsed_lines:
+                    if isinstance(ln, dict) and ln.get("uci_line"):
+                        all_lines.append(list(ln["uci_line"]))
+                if all_lines:
+                    pv_ucis = list(all_lines[0])
         except (TypeError, json.JSONDecodeError):
             pass
 
     if not pv_ucis and best_move_uci:
         pv_ucis = [best_move_uci]
     elif pv_ucis and best_move_uci and pv_ucis[0] != best_move_uci:
-        pv_ucis = [best_move_uci]
+        alt_first = next((ln for ln in all_lines if ln and ln[0] == best_move_uci), None)
+        pv_ucis = list(alt_first) if alt_first else [best_move_uci]
 
     for i in range(5):
         is_user_step = (i % 2 == 0)
@@ -209,6 +247,18 @@ def _build_opening_line(
                         chosen_uci = common
                 except ValueError:
                     pass
+            if chosen_uci is not None:
+                pv_matches = i < len(pv_ucis) and chosen_uci == pv_ucis[i]
+                if not pv_matches:
+                    prefix = [s["uci"] for s in steps] + [chosen_uci]
+                    matched_line = next(
+                        (ln for ln in all_lines if len(ln) >= len(prefix) and ln[: len(prefix)] == prefix),
+                        None,
+                    )
+                    if matched_line is not None:
+                        pv_ucis = list(matched_line)
+                    else:
+                        break
         if chosen_uci is None and i < len(pv_ucis):
             try:
                 mv_p = chess.Move.from_uci(pv_ucis[i])
@@ -264,29 +314,19 @@ def get_studies(
             f"SELECT id, white, black, result, date, played_at, eco, opening_name, "
             f"book_end_ply, endgame_start_ply, endgame_type, environment, time_class "
             f"FROM games WHERE {' AND '.join(clauses)} "
-            f"ORDER BY COALESCE(played_at, date, created_at) DESC",
+            f"ORDER BY COALESCE(played_at, REPLACE(date, '.', '-'), created_at) DESC",
             params,
         ).fetchall()
 
         progress_rows = conn.execute("SELECT * FROM puzzle_progress").fetchall()
         prog_map = {(r["game_id"], r["ply"]): dict(r) for r in progress_rows}
-
-        # Precompute most common opponent reply per position_key (freq >= 2)
-        ot_rows = conn.execute(
-            "SELECT position_key, move_uci, COUNT(*) as cnt "
-            "FROM opening_transitions GROUP BY position_key, move_uci "
-            "HAVING cnt >= 2 ORDER BY cnt DESC"
-        ).fetchall()
-        opp_reply_lookup: dict[str, str] = {}
-        for r in ot_rows:
-            opp_reply_lookup.setdefault(r["position_key"], r["move_uci"])
-
-        # Precompute reach counts per position_key
-        reach_rows = conn.execute(
-            "SELECT position_key, COUNT(DISTINCT game_id) as cnt "
-            "FROM opening_transitions GROUP BY position_key"
-        ).fetchall()
-        reach_map = {r["position_key"]: int(r["cnt"]) for r in reach_rows}
+        opening_prog_by_pos: dict[str, dict[str, Any]] = {}
+        for r in progress_rows:
+            if r["card_type"] == "opening" and r["position_key"]:
+                pk = r["position_key"]
+                prev_r = opening_prog_by_pos.get(pk)
+                if prev_r is None or (r["last_attempted_at"] or "") >= (prev_r.get("last_attempted_at") or ""):
+                    opening_prog_by_pos[pk] = dict(r)
 
     perspectives: list[tuple[Any, str]] = []
     for g in game_rows:
@@ -320,6 +360,8 @@ def get_studies(
 
     game_ids = list({g["id"] for g, _ in perspectives})
     plies_by_game: dict[str, dict[int, Any]] = defaultdict(dict)
+    ot_move_games: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    reach_games: dict[str, set[str]] = defaultdict(set)
     with get_conn() as conn:
         for i in range(0, len(game_ids), 500):
             chunk = game_ids[i : i + 500]
@@ -334,12 +376,32 @@ def get_studies(
             for p in rows:
                 plies_by_game[p["game_id"]][p["ply"]] = p
 
+            ot_rows = conn.execute(
+                f"SELECT game_id, position_key, move_uci FROM opening_transitions "
+                f"WHERE game_id IN ({ph})",
+                chunk,
+            ).fetchall()
+            for ot in ot_rows:
+                pk = ot["position_key"]
+                gid_ot = ot["game_id"]
+                reach_games[pk].add(gid_ot)
+                ot_move_games[pk][ot["move_uci"]].add(gid_ot)
+
+    opp_reply_lookup: dict[str, str] = {}
+    for pk, mv_map in ot_move_games.items():
+        ranked = sorted(
+            ((len(gids), uci) for uci, gids in mv_map.items() if len(gids) >= 2),
+            key=lambda x: (-x[0], x[1]),
+        )
+        if ranked:
+            opp_reply_lookup[pk] = ranked[0][1]
+    reach_map: dict[str, int] = {pk: len(gids) for pk, gids in reach_games.items()}
+
     opening_clusters: dict[str, dict[str, Any]] = {}
     endgame_studies: list[dict[str, Any]] = []
     tactic_drills: list[dict[str, Any]] = []
 
-    def _sm2_fields(gid: str, ply: int) -> dict[str, Any]:
-        pr = prog_map.get((gid, ply))
+    def _format_sm2(pr: dict[str, Any] | None) -> dict[str, Any]:
         if not pr:
             return {
                 "solved": False,
@@ -362,6 +424,12 @@ def get_studies(
             "next_review_at": pr.get("next_review_at"),
             "is_due": _is_due(pr.get("next_review_at"), solved),
         }
+
+    def _sm2_fields(gid: str, ply: int) -> dict[str, Any]:
+        return _format_sm2(prog_map.get((gid, ply)))
+
+    def _sm2_fields_for_opening(pos_key: str, gid: str, ply: int) -> dict[str, Any]:
+        return _format_sm2(opening_prog_by_pos.get(pos_key) or prog_map.get((gid, ply)))
 
     for g, side in perspectives:
         gid = g["id"]
@@ -510,15 +578,15 @@ def get_studies(
         common_san, common_cnt = cl["played_sans"].most_common(1)[0]
         n_games = len(cl["game_ids"])
         context = (
-            f"Reached in {reach} game{'s' if reach == 1 else 's'} "
-            f"(won {cl['wins']}, drew {cl['draws']}, lost {cl['losses']}). "
-            f"You played {common_san} {common_cnt} time{'s' if common_cnt == 1 else 's'} "
+            f"Reached in {reach} game{'' if reach == 1 else 's'} "
+            f"(mistake in {n_games}: won {cl['wins']}, drew {cl['draws']}, lost {cl['losses']}). "
+            f"You played {common_san} {common_cnt} time{'' if common_cnt == 1 else 's'} "
             f"(-{avg_drop:.1f}% avg win drop)."
         )
         line = _build_opening_line(
             cl["fen_before"], cl["best_uci"], cl["pv_json_before"], opp_reply_lookup
         )
-        sm2 = _sm2_fields(cl["game_id"], cl["ply"])
+        sm2 = _sm2_fields_for_opening(cl["position_key"], cl["game_id"], cl["ply"])
         opening_studies.append(
             {
                 "game_id": cl["game_id"],
@@ -583,6 +651,7 @@ async def evaluate_endgame_step(
     difficulty: str,
     engine_manager: EngineManager,
     settings: dict[str, Any],
+    moves_played: int = 0,
 ) -> dict[str, Any]:
     """Evaluate a user's endgame study move and reply with Stockfish (plus optional tablebase)."""
     board = chess.Board(fen)
@@ -651,8 +720,8 @@ async def evaluate_endgame_step(
             "tablebase": tb_after_user,
         }
 
-    # Check if user ended the game (checkmate/stalemate/insufficient material)
-    if after_user.is_game_over(claim_draw=False):
+    # Check if user ended the game (checkmate/stalemate/insufficient material/claimable draw)
+    if after_user.is_game_over(claim_draw=True):
         return {
             "verdict": "ok",
             "user_san": user_san,
@@ -673,13 +742,9 @@ async def evaluate_endgame_step(
             "tablebase": tb_after_user,
         }
 
-    # Compute opponent reply using isolated _explorer_engine
+    # Compute opponent reply using isolated _explorer_engine with timeout & auto-recovery
     diff_depth = {"club": 10, "strong": 14, "max": 18}.get(difficulty, 14)
-    engine = await engine_manager.ensure_explorer()
-    import chess.engine as _ce
-
-    async with engine_manager._explorer_lock:
-        info = await engine.analyse(after_user, _ce.Limit(depth=diff_depth, time=0.7))
+    info = await engine_manager.best_move_reply(after_user, depth=diff_depth, time_limit=0.7)
     pv = info.get("pv") or []
     reply_move = pv[0] if pv else next(iter(after_user.legal_moves))
     reply_san = after_user.san(reply_move)
@@ -687,14 +752,42 @@ async def evaluate_endgame_step(
     after_reply = after_user.copy(stack=False)
     after_reply.push(reply_move)
 
-    score_w = info.get("score").white() if info.get("score") else None
-    rep_mate = score_w.mate() if score_w else None
-    rep_cp = (10000 if rep_mate > 0 else -10000) if rep_mate is not None else (score_w.score() if score_w else 0)
     from .metrics import score_to_win_pct
-    rep_win_w = score_to_win_pct(rep_cp, rep_mate)
+
+    reply_game_over = after_reply.is_game_over(claim_draw=True)
+    if after_reply.is_checkmate():
+        winner_is_white = after_user.turn == chess.WHITE
+        rep_mate = 0
+        rep_cp = 10000 if winner_is_white else -10000
+        rep_win_w = 100.0 if winner_is_white else 0.0
+    elif reply_game_over:
+        rep_mate = None
+        rep_cp = 0
+        rep_win_w = 50.0
+    else:
+        score_w = info.get("score").white() if info.get("score") else None
+        rep_mate = score_w.mate() if score_w else None
+        rep_cp = (10000 if rep_mate > 0 else -10000) if rep_mate is not None else (score_w.score() if score_w else 0)
+        rep_win_w = score_to_win_pct(rep_cp, rep_mate)
     tb_reply = await probe_tablebase(after_reply.fen(), syzygy_path, use_tb)
 
-    complete = after_reply.is_game_over(claim_draw=False)
+    step_num = int(moves_played) + 1
+    study_complete = reply_game_over
+    if after_reply.is_checkmate():
+        reason = "Checkmate on the board."
+    elif reply_game_over:
+        reason = "Draw reached."
+    else:
+        user_win_after_reply = mover_win_pct(rep_win_w, user_side)
+        if objective == "defend" and step_num >= 6 and user_win_after_reply >= 35.0:
+            study_complete = True
+            reason = f"Great defense! Held for {step_num} moves ({user_win_after_reply:.0f}% chances)."
+        elif objective == "convert" and step_num >= 6 and user_win_after_reply >= 88.0:
+            study_complete = True
+            reason = f"Clean conversion! Completely winning after {step_num} moves ({user_win_after_reply:.0f}%)."
+        else:
+            reason = f"Good move ({user_san}). Opponent replies {reply_san}."
+
     return {
         "verdict": "ok",
         "user_san": user_san,
@@ -702,7 +795,7 @@ async def evaluate_endgame_step(
         "best_uci": ev["best_uci"],
         "best_san": ev["best_san"],
         "win_drop": round(win_drop, 1),
-        "reason": f"Good move ({user_san}). Opponent replies {reply_san}.",
+        "reason": reason,
         "fen_after_user": after_user.fen(),
         "reply_uci": reply_uci,
         "reply_san": reply_san,
@@ -710,7 +803,7 @@ async def evaluate_endgame_step(
         "eval_cp": rep_cp,
         "mate_in": rep_mate,
         "win_pct_white": round(rep_win_w, 2),
-        "game_over": complete,
-        "study_complete": complete,
+        "game_over": reply_game_over,
+        "study_complete": study_complete,
         "tablebase": tb_reply,
     }

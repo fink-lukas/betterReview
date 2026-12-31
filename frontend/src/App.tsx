@@ -11,6 +11,7 @@ import { SettingsModal } from "./components/SettingsModal";
 import { StudiesView } from "./components/StudiesView";
 import type { AnalysisProgress, GamePatch, GameRecord, HealthInfo, ImportJob, Settings } from "./types";
 import { playReviewCompleteSound } from "./utils/sound";
+import { LICHESS_BOARD_MAP, PIECE_CODES } from "./utils/themes";
 
 const DEFAULT_SETTINGS: Settings = {
   threads: 12,
@@ -19,6 +20,9 @@ const DEFAULT_SETTINGS: Settings = {
   custom_depth: 20,
   engine_path: "",
   board_theme: "green",
+  piece_set: "cburnett",
+  board_light_color: "#eeeed2",
+  board_dark_color: "#769656",
   sound_enabled: true,
   my_usernames: [],
 };
@@ -84,6 +88,24 @@ export default function App() {
     refreshGames();
   }, [refreshGames]);
 
+  // Sync piece set and custom/Lichess board theme to root element
+  useEffect(() => {
+    const root = document.documentElement;
+    const setId = settings.piece_set || "cburnett";
+    root.dataset.pieceSet = setId;
+    for (const code of PIECE_CODES) {
+      root.style.setProperty(`--piece-${code}`, `url("/pieces/${setId}/${code}.svg")`);
+    }
+    const boardFile = LICHESS_BOARD_MAP[settings.board_theme];
+    if (boardFile) {
+      root.style.setProperty("--board-image", `url("/boards/${boardFile}")`);
+    } else {
+      root.style.removeProperty("--board-image");
+    }
+    root.style.setProperty("--board-light", settings.board_light_color || "#eeeed2");
+    root.style.setProperty("--board-dark", settings.board_dark_color || "#769656");
+  }, [settings.piece_set, settings.board_theme, settings.board_light_color, settings.board_dark_color]);
+
   // Load full game details when activeGameId changes
   useEffect(() => {
     if (!activeGameId) {
@@ -122,9 +144,11 @@ export default function App() {
             }
           } else if (msg.type === "progress" && msg.game_id) {
             setProgressMap((prev) => ({ ...prev, [msg.game_id]: msg }));
-            if (msg.status === "completed" || msg.status === "failed") {
+            if (msg.status === "completed" || msg.status === "failed" || msg.status === "cancelled") {
               refreshGames();
-              setInsightsRefresh((n) => n + 1);
+              if (msg.status !== "cancelled") {
+                setInsightsRefresh((n) => n + 1);
+              }
               if (msg.game_id === activeGameIdRef.current) {
                 loadGame(msg.game_id);
               }
@@ -219,6 +243,23 @@ export default function App() {
       }
       setInsightsRefresh((n) => n + 1);
       showToast("Game deleted.");
+    } catch (err) {
+      showToast((err as Error).message, true);
+    }
+  };
+
+  const handleDeleteBatch = async (gameIds: string[]) => {
+    if (gameIds.length === 0) return;
+    try {
+      const res = await api.deleteBatch(gameIds);
+      setGamesTotal((t) => Math.max(0, t - res.deleted));
+      setLibraryRefresh((n) => n + 1);
+      if (activeGameIdRef.current && res.game_ids.includes(activeGameIdRef.current)) {
+        setActiveGameId(null);
+        setActiveGame(null);
+      }
+      setInsightsRefresh((n) => n + 1);
+      showToast(`Deleted ${res.deleted} game${res.deleted === 1 ? "" : "s"}.`);
     } catch (err) {
       showToast((err as Error).message, true);
     }
@@ -332,6 +373,7 @@ export default function App() {
             Importing from <strong>{activeImportJob.source}</strong> ({activeImportJob.username}):{" "}
             {activeImportJob.fetched} fetched · <strong>{activeImportJob.imported}</strong> new ·{" "}
             {activeImportJob.skipped_duplicates} skipped
+            {activeImportJob.filtered_out ? ` · ${activeImportJob.filtered_out} excluded` : ""}
             {activeImportJob.current_label ? ` — ${activeImportJob.current_label}` : ""}
           </span>
           <button
@@ -346,7 +388,7 @@ export default function App() {
       <main className="workspace">
         {view === "review" && (
           <ReviewView
-            game={activeGame}
+            game={activeGame && activeGame.id === activeGameId ? activeGame : null}
             initialPly={initialPly}
             progress={activeGameId ? progressMap[activeGameId] ?? null : null}
             settings={settings}
@@ -368,6 +410,7 @@ export default function App() {
             onAnalyzeBatch={handleAnalyzeBatch}
             onPatchGame={handlePatchGame}
             onDeleteGame={handleDeleteGame}
+            onDeleteBatch={handleDeleteBatch}
             onOpenImport={() => setShowImport(true)}
             onLoadSample={handleLoadSample}
             onToast={showToast}

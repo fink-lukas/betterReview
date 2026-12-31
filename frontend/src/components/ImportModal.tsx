@@ -11,6 +11,14 @@ interface ImportModalProps {
   onToast: (msg: string, isError?: boolean) => void;
 }
 
+const ALL_TIME_CLASSES = [
+  { key: "bullet", label: "Bullet" },
+  { key: "blitz", label: "Blitz" },
+  { key: "rapid", label: "Rapid" },
+  { key: "classical", label: "Classical" },
+  { key: "correspondence", label: "Daily" },
+];
+
 function monthsAgoIso(months: number): string {
   const d = new Date();
   d.setMonth(d.getMonth() - months);
@@ -30,6 +38,17 @@ export function ImportModal({
   const [rememberUser, setRememberUser] = useState(true);
   const [limit, setLimit] = useState(20);
   const [sinceDate, setSinceDate] = useState(monthsAgoIso(3));
+  const [untilDate, setUntilDate] = useState("");
+  const [selectedTcs, setSelectedTcs] = useState<string[]>([
+    "bullet",
+    "blitz",
+    "rapid",
+    "classical",
+    "correspondence",
+  ]);
+  const [ratedFilter, setRatedFilter] = useState<"all" | "rated" | "casual">("all");
+  const [minMoves, setMinMoves] = useState(0);
+  const [bulkColor, setBulkColor] = useState<"both" | "white" | "black">("both");
   const [autoAnalyzeLimit, setAutoAnalyzeLimit] = useState(0);
   const [loading, setLoading] = useState(false);
   const [previews, setPreviews] = useState<RemoteGamePreview[]>([]);
@@ -40,6 +59,15 @@ export function ImportModal({
   const [preset, setPreset] = useState<string>(settings.preset);
   const [error, setError] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
+
+  const toggleTc = (key: string) => {
+    setSelectedTcs((prev) => {
+      if (prev.includes(key)) {
+        return prev.length > 1 ? prev.filter((k) => k !== key) : prev;
+      }
+      return [...prev, key];
+    });
+  };
 
   const handleFetch = async () => {
     if (!username.trim()) return;
@@ -92,6 +120,11 @@ export function ImportModal({
         source: tab,
         username: username.trim(),
         since_date: sinceDate || null,
+        until_date: untilDate || null,
+        time_classes: selectedTcs.length < ALL_TIME_CLASSES.length ? selectedTcs : undefined,
+        rated_filter: ratedFilter,
+        min_moves: minMoves,
+        color: bulkColor,
         auto_analyze_limit: autoAnalyzeLimit,
         preset,
       });
@@ -139,7 +172,7 @@ export function ImportModal({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+      <div className="modal" role="dialog" aria-modal="true" aria-label="Import Games" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <div className="modal-title">Import Games</div>
           <button className="icon-btn" onClick={onClose}>
@@ -148,22 +181,13 @@ export function ImportModal({
         </div>
 
         <div className="tab-strip" style={{ padding: "0 16px" }}>
-          <button
-            className={tab === "chesscom" ? "active" : ""}
-            onClick={() => { setTab("chesscom"); setPreviews([]); setError(null); }}
-          >
+          <button className={tab === "chesscom" ? "active" : ""} onClick={() => { setTab("chesscom"); setPreviews([]); setError(null); }}>
             Chess.com
           </button>
-          <button
-            className={tab === "lichess" ? "active" : ""}
-            onClick={() => { setTab("lichess"); setPreviews([]); setError(null); }}
-          >
+          <button className={tab === "lichess" ? "active" : ""} onClick={() => { setTab("lichess"); setPreviews([]); setError(null); }}>
             Lichess
           </button>
-          <button
-            className={tab === "pgn" ? "active" : ""}
-            onClick={() => { setTab("pgn"); setError(null); }}
-          >
+          <button className={tab === "pgn" ? "active" : ""} onClick={() => { setTab("pgn"); setError(null); }}>
             PGN / File
           </button>
         </div>
@@ -172,16 +196,10 @@ export function ImportModal({
           {(tab === "chesscom" || tab === "lichess") && (
             <>
               <div style={{ display: "flex", gap: 4 }}>
-                <button
-                  className={`btn btn-sm ${mode === "recent" ? "btn-primary" : ""}`}
-                  onClick={() => setMode("recent")}
-                >
+                <button className={`btn btn-sm ${mode === "recent" ? "btn-primary" : ""}`} onClick={() => setMode("recent")}>
                   Pick Recent
                 </button>
-                <button
-                  className={`btn btn-sm ${mode === "bulk" ? "btn-primary" : ""}`}
-                  onClick={() => setMode("bulk")}
-                >
+                <button className={`btn btn-sm ${mode === "bulk" ? "btn-primary" : ""}`} onClick={() => setMode("bulk")}>
                   Import All Since Date
                 </button>
               </div>
@@ -197,11 +215,7 @@ export function ImportModal({
                 />
                 {mode === "recent" && (
                   <>
-                    <select
-                      className="select"
-                      value={limit}
-                      onChange={(e) => setLimit(Number(e.target.value))}
-                    >
+                    <select className="select" value={limit} onChange={(e) => setLimit(Number(e.target.value))}>
                       <option value={10}>Last 10</option>
                       <option value={20}>Last 20</option>
                       <option value={40}>Last 40</option>
@@ -214,69 +228,116 @@ export function ImportModal({
               </div>
 
               <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, color: "var(--text-muted)", cursor: "pointer" }}>
-                <input
-                  type="checkbox"
-                  checked={rememberUser}
-                  onChange={(e) => setRememberUser(e.target.checked)}
-                />
+                <input type="checkbox" checked={rememberUser} onChange={(e) => setRememberUser(e.target.checked)} />
                 Remember as my username (auto-orient board & filter Insights / Openings)
               </label>
 
               {mode === "bulk" && (
-                <>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 8, background: "#1f1e1b", border: "1px solid var(--border)", borderRadius: 4, padding: 12 }}>
-                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                      <span className="field-label" style={{ marginRight: 4 }}>Cutoff:</span>
-                      {[
-                        { label: "1 mo", fn: () => setSinceDate(monthsAgoIso(1)) },
-                        { label: "3 mo", fn: () => setSinceDate(monthsAgoIso(3)) },
-                        { label: "6 mo", fn: () => setSinceDate(monthsAgoIso(6)) },
-                        { label: "12 mo", fn: () => setSinceDate(monthsAgoIso(12)) },
-                        { label: "All time", fn: () => setSinceDate("") },
-                      ].map((p) => (
-                        <button key={p.label} className="btn btn-sm" onClick={p.fn}>
-                          {p.label}
+                <div style={{ display: "flex", flexDirection: "column", gap: 10, background: "#1f1e1b", border: "1px solid var(--border)", borderRadius: 4, padding: 12 }}>
+                  {/* Date Range */}
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                    <span className="field-label" style={{ marginRight: 2 }}>Since:</span>
+                    {[
+                      { label: "1 mo", fn: () => setSinceDate(monthsAgoIso(1)) },
+                      { label: "3 mo", fn: () => setSinceDate(monthsAgoIso(3)) },
+                      { label: "6 mo", fn: () => setSinceDate(monthsAgoIso(6)) },
+                      { label: "12 mo", fn: () => setSinceDate(monthsAgoIso(12)) },
+                      { label: "All time", fn: () => setSinceDate("") },
+                    ].map((p) => (
+                      <button key={p.label} className="btn btn-sm" onClick={p.fn}>{p.label}</button>
+                    ))}
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                    <div className="field-row">
+                      <label className="field-label">From date</label>
+                      <input type="date" className="input" value={sinceDate} onChange={(e) => setSinceDate(e.target.value)} />
+                    </div>
+                    <div className="field-row">
+                      <label className="field-label">Until date (optional)</label>
+                      <input type="date" className="input" value={untilDate} onChange={(e) => setUntilDate(e.target.value)} />
+                    </div>
+                  </div>
+
+                  {/* Time Controls Inclusion / Exclusion */}
+                  <div className="field-row">
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <label className="field-label">Include Time Controls (click to exclude)</label>
+                      <div style={{ display: "flex", gap: 4 }}>
+                        <button
+                          className="btn btn-sm btn-ghost"
+                          style={{ padding: "2px 6px", fontSize: 11 }}
+                          onClick={() => setSelectedTcs(["blitz", "rapid", "classical", "correspondence"])}
+                        >
+                          No Bullet
+                        </button>
+                        <button
+                          className="btn btn-sm btn-ghost"
+                          style={{ padding: "2px 6px", fontSize: 11 }}
+                          onClick={() => setSelectedTcs(["rapid", "classical"])}
+                        >
+                          Rapid & Classical
+                        </button>
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      {ALL_TIME_CLASSES.map((tc) => (
+                        <button
+                          key={tc.key}
+                          className={`tc-chip ${selectedTcs.includes(tc.key) ? "active" : ""}`}
+                          onClick={() => toggleTc(tc.key)}
+                        >
+                          {tc.label}
                         </button>
                       ))}
-                      <input
-                        type="date"
-                        className="input"
-                        style={{ padding: "4px 6px", marginLeft: "auto" }}
-                        value={sinceDate}
-                        onChange={(e) => setSinceDate(e.target.value)}
-                      />
                     </div>
-                    <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.45 }}>
-                      Bulk-imported games are indexed immediately for Library & Opening Explorer. Queue engine analysis afterward for the games you want reviewed.
-                    </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, justifyContent: "space-between" }}>
-                      <label className="field-label">Auto-analyze</label>
-                      <select
-                        className="select"
-                        value={autoAnalyzeLimit}
-                        onChange={(e) => setAutoAnalyzeLimit(Number(e.target.value))}
-                      >
-                        <option value={0}>Do not auto-analyze (recommended)</option>
-                        <option value={10}>Auto-analyze newest 10</option>
-                        <option value={25}>Auto-analyze newest 25</option>
+                  </div>
+
+                  {/* Extra Filters */}
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
+                    <div className="field-row">
+                      <label className="field-label">Games</label>
+                      <select className="select" value={ratedFilter} onChange={(e) => setRatedFilter(e.target.value as "all" | "rated" | "casual")}>
+                        <option value="all">Rated + Casual</option>
+                        <option value="rated">Rated only</option>
+                        <option value="casual">Casual only</option>
                       </select>
                     </div>
-                    {autoAnalyzeLimit > 0 && (
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, justifyContent: "space-between" }}>
-                        <label className="field-label">Engine preset</label>
-                        <select className="select" value={preset} onChange={(e) => setPreset(e.target.value)}>
-                          <option value="fast">Fast (depth 16)</option>
-                          <option value="balanced">Balanced (depth 20)</option>
-                          <option value="deep">Deep (depth 24)</option>
-                        </select>
-                      </div>
-                    )}
+                    <div className="field-row">
+                      <label className="field-label">Min moves</label>
+                      <select className="select" value={minMoves} onChange={(e) => setMinMoves(Number(e.target.value))}>
+                        <option value={0}>Any length</option>
+                        <option value={4}>≥ 4 moves</option>
+                        <option value={6}>≥ 6 moves</option>
+                        <option value={10}>≥ 10 moves</option>
+                      </select>
+                    </div>
+                    <div className="field-row">
+                      <label className="field-label">Color</label>
+                      <select className="select" value={bulkColor} onChange={(e) => setBulkColor(e.target.value as "both" | "white" | "black")}>
+                        <option value="both">Both colors</option>
+                        <option value="white">White only</option>
+                        <option value="black">Black only</option>
+                      </select>
+                    </div>
                   </div>
-                </>
+
+                  <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                    Bulk-imported games are indexed immediately for Library & Opening Explorer. Queue engine analysis afterward for the games you want reviewed.
+                  </div>
+
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, justifyContent: "space-between" }}>
+                    <label className="field-label">Auto-analyze</label>
+                    <select className="select" value={autoAnalyzeLimit} onChange={(e) => setAutoAnalyzeLimit(Number(e.target.value))}>
+                      <option value={0}>Do not auto-analyze (recommended)</option>
+                      <option value={10}>Auto-analyze newest 10</option>
+                      <option value={25}>Auto-analyze newest 25</option>
+                    </select>
+                  </div>
+                </div>
               )}
 
               {mode === "recent" && previews.length > 0 && (
-                <div style={{ border: "1px solid var(--border)", borderRadius: 4, maxHeight: 280, overflowY: "auto" }}>
+                <div className="table-scroll" style={{ border: "1px solid var(--border)", borderRadius: 4, maxHeight: 280, overflowY: "auto" }}>
                   <table className="data-table">
                     <thead>
                       <tr>
@@ -299,22 +360,14 @@ export function ImportModal({
                     <tbody>
                       {previews.map((g, i) => (
                         <tr key={i} style={{ opacity: g.already_imported ? 0.55 : 1 }}>
-                          <td>
-                            <input
-                              type="checkbox"
-                              checked={selectedIdx.has(i)}
-                              onChange={() => toggleIdx(i)}
-                            />
-                          </td>
+                          <td><input type="checkbox" checked={selectedIdx.has(i)} onChange={() => toggleIdx(i)} /></td>
                           <td>
                             <span style={{ fontWeight: 600 }}>{g.white}</span>
                             {g.white_elo ? <span className="num" style={{ color: "var(--text-dim)" }}> ({g.white_elo})</span> : null}
                             <span style={{ color: "var(--text-dim)" }}> vs </span>
                             <span style={{ fontWeight: 600 }}>{g.black}</span>
                             {g.black_elo ? <span className="num" style={{ color: "var(--text-dim)" }}> ({g.black_elo})</span> : null}
-                            {g.already_imported && (
-                              <span style={{ marginLeft: 6, fontSize: 11, color: "var(--text-dim)" }}>(in library)</span>
-                            )}
+                            {g.already_imported && <span style={{ marginLeft: 6, fontSize: 11, color: "var(--text-dim)" }}>(in library)</span>}
                           </td>
                           <td className="num">{g.result}</td>
                           <td style={{ textTransform: "capitalize", color: "var(--text-muted)" }}>{g.time_class}</td>
@@ -341,13 +394,7 @@ export function ImportModal({
               >
                 <Upload size={16} style={{ verticalAlign: "middle", marginRight: 6 }} />
                 Click to select or drop a <strong>.pgn</strong> file here
-                <input
-                  ref={fileRef}
-                  type="file"
-                  accept=".pgn,.txt"
-                  style={{ display: "none" }}
-                  onChange={(e) => handleFile(e.target.files?.[0])}
-                />
+                <input ref={fileRef} type="file" accept=".pgn,.txt" style={{ display: "none" }} onChange={(e) => handleFile(e.target.files?.[0])} />
               </div>
               <textarea
                 className="textarea"
@@ -358,11 +405,7 @@ export function ImportModal({
               />
               <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                 <label className="field-label" style={{ whiteSpace: "nowrap" }}>Environment</label>
-                <select
-                  className="select"
-                  value={pgnEnv}
-                  onChange={(e) => setPgnEnv(e.target.value as "auto" | "online" | "otb")}
-                >
+                <select className="select" value={pgnEnv} onChange={(e) => setPgnEnv(e.target.value as "auto" | "online" | "otb")}>
                   <option value="auto">Auto-detect from PGN</option>
                   <option value="online">Online</option>
                   <option value="otb">OTB (Over the Board)</option>
@@ -371,26 +414,17 @@ export function ImportModal({
             </>
           )}
 
-          {error && (
-            <div style={{ color: "#f3b5b4", fontSize: 12.5 }}>{error}</div>
-          )}
+          {error && <div style={{ color: "#f3b5b4", fontSize: 12.5 }}>{error}</div>}
 
           {(tab === "pgn" || mode === "recent") && (
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", paddingTop: 4 }}>
               <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12.5, cursor: "pointer" }}>
-                <input
-                  type="checkbox"
-                  checked={autoAnalyze}
-                  onChange={(e) => setAutoAnalyze(e.target.checked)}
-                />
+                <input type="checkbox" checked={autoAnalyze} onChange={(e) => setAutoAnalyze(e.target.checked)} />
                 Analyze immediately with Stockfish
               </label>
-              <select
-                className="select"
-                value={preset}
-                disabled={!autoAnalyze}
-                onChange={(e) => setPreset(e.target.value)}
-              >
+              <select className="select" value={preset} disabled={!autoAnalyze} onChange={(e) => setPreset(e.target.value)}>
+                <option value="auto">Auto (by time control)</option>
+                <option value="quick">Quick (depth 12)</option>
                 <option value="fast">Fast (depth 16)</option>
                 <option value="balanced">Balanced (depth 20)</option>
                 <option value="deep">Deep (depth 24)</option>
@@ -400,9 +434,7 @@ export function ImportModal({
         </div>
 
         <div className="modal-foot">
-          <button className="btn btn-ghost" onClick={onClose}>
-            Cancel
-          </button>
+          <button className="btn btn-ghost" onClick={onClose}>Cancel</button>
           {tab === "pgn" ? (
             <button className="btn btn-primary" disabled={loading || !pgnText.trim()} onClick={handleImportPgn}>
               {loading ? "Importing..." : "Import PGN"}
@@ -412,11 +444,7 @@ export function ImportModal({
               {loading ? "Starting..." : "Start Bulk Import"}
             </button>
           ) : (
-            <button
-              className="btn btn-primary"
-              disabled={loading || selectedIdx.size === 0}
-              onClick={handleImportSelected}
-            >
+            <button className="btn btn-primary" disabled={loading || selectedIdx.size === 0} onClick={handleImportSelected}>
               {loading ? "Importing..." : `Import Selected (${selectedIdx.size})`}
             </button>
           )}

@@ -14,6 +14,13 @@ from .config import DEFAULT_ENGINE_PATH
 from .metrics import score_to_win_pct
 
 
+def _validate_board(fen: str) -> chess.Board:
+    board = chess.Board(fen)
+    if not board.is_valid():
+        raise ValueError("Invalid chess position (illegal board state).")
+    return board
+
+
 def _parse_white_score(score: chess.engine.PovScore | None) -> tuple[int | None, int | None, float]:
     """Return (eval_cp_white, mate_in_white, win_pct_white)."""
     if score is None:
@@ -66,6 +73,7 @@ class EngineManager:
         self._explorer_transport: asyncio.SubprocessTransport | None = None
         self._explorer_engine: chess.engine.UciProtocol | None = None
         self._explorer_lock = asyncio.Lock()
+        self._preempt_waiters: int = 0
 
         self.engine_name: str = "Not started"
         self.status: str = "stopped"
@@ -114,21 +122,42 @@ class EngineManager:
             self.status = "ready"
             return engine
 
+    async def _reset_explorer_unlocked(self) -> None:
+        """Force-close and clear the explorer engine. Caller must hold `_explorer_lock`."""
+        engine = self._explorer_engine
+        transport = self._explorer_transport
+        self._explorer_engine = None
+        self._explorer_transport = None
+        if engine is not None:
+            try:
+                await asyncio.wait_for(engine.quit(), timeout=1.5)
+            except Exception:
+                pass
+        if transport is not None:
+            try:
+                transport.close()
+            except Exception:
+                pass
+
+    async def _ensure_explorer_unlocked(self) -> chess.engine.UciProtocol:
+        """Return a live explorer engine. Caller must hold `_explorer_lock`."""
+        if self._is_alive(self._explorer_engine, self._explorer_transport):
+            return self._explorer_engine  # type: ignore[return-value]
+        exp_threads = max(1, min(6, self.threads))
+        exp_hash = max(64, min(256, self.hash_mb))
+        transport, engine = await self._spawn_engine(
+            self.engine_path, exp_threads, exp_hash
+        )
+        self._explorer_transport = transport
+        self._explorer_engine = engine
+        if self.engine_name == "Not started":
+            self.engine_name = engine.id.get("name", "UCI Engine")
+        self.status = "ready"
+        return engine
+
     async def ensure_explorer(self) -> chess.engine.UciProtocol:
         async with self._explorer_lock:
-            if self._is_alive(self._explorer_engine, self._explorer_transport):
-                return self._explorer_engine  # type: ignore[return-value]
-            exp_threads = max(1, min(6, self.threads))
-            exp_hash = max(64, min(256, self.hash_mb))
-            transport, engine = await self._spawn_engine(
-                self.engine_path, exp_threads, exp_hash
-            )
-            self._explorer_transport = transport
-            self._explorer_engine = engine
-            if self.engine_name == "Not started":
-                self.engine_name = engine.id.get("name", "UCI Engine")
-            self.status = "ready"
-            return engine
+            return await self._ensure_explorer_unlocked()
 
     async def configure(
         self, *, engine_path: str | None = None, threads: int | None = None, hash_mb: int | None = None
@@ -259,39 +288,86 @@ class EngineManager:
             "nps": nps,
         }
 
+    async def best_move_reply(
+        self, board: chess.Board, *, depth: int = 14, time_limit: float = 0.7
+    ) -> chess.engine.InfoDict:
+        """Compute a single opponent reply on the explorer engine with timeout & auto-recovery."""
+        self._preempt_waiters += 1
+        try:
+            async with self._explorer_lock:
+                last_exc: Exception | None = None
+                for attempt in range(2):
+                    try:
+                        engine = await self._ensure_explorer_unlocked()
+                        return await asyncio.wait_for(
+                            engine.analyse(
+                                board, chess.engine.Limit(depth=depth, time=time_limit)
+                            ),
+                            timeout=max(5.0, time_limit + 6.0),
+                        )
+                    except (asyncio.TimeoutError, chess.engine.EngineError, asyncio.InvalidStateError) as exc:
+                        last_exc = exc
+                        await self._reset_explorer_unlocked()
+                        if attempt == 1:
+                            raise
+                raise RuntimeError(f"Explorer engine failed: {last_exc}")
+        finally:
+            self._preempt_waiters = max(0, self._preempt_waiters - 1)
+
     async def evaluate_single_move(
         self, fen: str, uci_move: str, depth: int = 16
     ) -> dict[str, Any]:
-        """Evaluate a candidate move on `fen` for Retry Mistake Mode."""
-        board = chess.Board(fen)
+        """Evaluate a candidate move on `fen` for Retry Mistake & Study modes."""
+        board = _validate_board(fen)
         move = chess.Move.from_uci(uci_move)
         if move not in board.legal_moves:
             raise ValueError(f"Illegal move {uci_move} for position")
         san = board.san(move)
 
-        engine = await self.ensure_explorer()
         limit_before = chess.engine.Limit(depth=depth, time=0.8)
         limit_after = chess.engine.Limit(depth=max(12, depth - 1), time=0.6)
 
-        async with self._explorer_lock:
-            before_infos = await engine.analyse(board, limit_before, multipv=min(2, board.legal_moves.count()))
-            b_list = before_infos if isinstance(before_infos, list) else [before_infos]
-            b_list.sort(key=lambda d: int(d.get("multipv") or 1))
-            b_pv = _pv_to_dict(board, b_list[0])
-            best_uci = b_pv["uci_line"][0] if b_pv["uci_line"] else None
-            best_san = b_pv["san_line"][0] if b_pv["san_line"] else None
+        self._preempt_waiters += 1
+        try:
+            async with self._explorer_lock:
+                for attempt in range(2):
+                    try:
+                        engine = await self._ensure_explorer_unlocked()
+                        before_infos = await asyncio.wait_for(
+                            engine.analyse(
+                                board,
+                                limit_before,
+                                multipv=min(2, board.legal_moves.count()),
+                            ),
+                            timeout=8.0,
+                        )
+                        b_list = before_infos if isinstance(before_infos, list) else [before_infos]
+                        b_list.sort(key=lambda d: int(d.get("multipv") or 1))
+                        b_pv = _pv_to_dict(board, b_list[0])
+                        best_uci = b_pv["uci_line"][0] if b_pv["uci_line"] else None
+                        best_san = b_pv["san_line"][0] if b_pv["san_line"] else None
 
-            after = board.copy(stack=False)
-            after.push(move)
-            if after.is_checkmate():
-                a_cp = 10000 if board.turn == chess.WHITE else -10000
-                a_mate = 0
-                a_win_white = 100.0 if board.turn == chess.WHITE else 0.0
-            elif after.is_game_over(claim_draw=False):
-                a_cp, a_mate, a_win_white = 0, None, 50.0
-            else:
-                after_info = await engine.analyse(after, limit_after)
-                a_cp, a_mate, a_win_white = _parse_white_score(after_info.get("score"))
+                        after = board.copy(stack=False)
+                        after.push(move)
+                        if after.is_checkmate():
+                            a_cp = 10000 if board.turn == chess.WHITE else -10000
+                            a_mate = 0
+                            a_win_white = 100.0 if board.turn == chess.WHITE else 0.0
+                        elif after.is_game_over(claim_draw=False):
+                            a_cp, a_mate, a_win_white = 0, None, 50.0
+                        else:
+                            after_info = await asyncio.wait_for(
+                                engine.analyse(after, limit_after),
+                                timeout=8.0,
+                            )
+                            a_cp, a_mate, a_win_white = _parse_white_score(after_info.get("score"))
+                        break
+                    except (asyncio.TimeoutError, chess.engine.EngineError, asyncio.InvalidStateError):
+                        await self._reset_explorer_unlocked()
+                        if attempt == 1:
+                            raise
+        finally:
+            self._preempt_waiters = max(0, self._preempt_waiters - 1)
 
         side = "white" if board.turn == chess.WHITE else "black"
         win_before = b_pv["win_pct_white"] if side == "white" else 100.0 - b_pv["win_pct_white"]
@@ -323,7 +399,7 @@ class EngineManager:
         self, fen: str, *, multipv: int = 3, max_depth: int = 28
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream live MultiPV Stockfish updates for the Explorer panel."""
-        board = chess.Board(fen)
+        board = _validate_board(fen)
         if board.is_game_over(claim_draw=False):
             yield {
                 "fen": fen,
@@ -335,38 +411,57 @@ class EngineManager:
             }
             return
 
-        engine = await self.ensure_explorer()
         actual_multipv = max(1, min(multipv, board.legal_moves.count()))
         limit = chess.engine.Limit(depth=max_depth, time=20.0)
 
         async with self._explorer_lock:
+            engine = await self._ensure_explorer_unlocked()
             lines_by_idx: dict[int, dict[str, Any]] = {}
             last_depth = -1
             last_nps = 0
             last_nodes = 0
-            with await engine.analysis(board, limit, multipv=actual_multipv) as analysis:
-                async for info in analysis:
-                    mpv = int(info.get("multipv") or 1)
-                    if "score" not in info or "pv" not in info:
-                        continue
-                    lines_by_idx[mpv] = _pv_to_dict(board, info)
-                    cur_depth = int(info.get("depth") or 0)
-                    last_nps = int(info.get("nps") or last_nps)
-                    last_nodes = int(info.get("nodes") or last_nodes)
-                    # Emit whenever we have a fresh complete depth snapshot or depth advances
-                    if cur_depth >= last_depth and (
-                        mpv == actual_multipv or len(lines_by_idx) == 1
-                    ):
-                        last_depth = cur_depth
-                        ordered = [lines_by_idx[k] for k in sorted(lines_by_idx)]
-                        yield {
-                            "fen": fen,
-                            "depth": cur_depth,
-                            "nps": last_nps,
-                            "nodes": last_nodes,
-                            "lines": ordered,
-                            "game_over": False,
-                        }
+            try:
+                analysis = await asyncio.wait_for(
+                    engine.analysis(board, limit, multipv=actual_multipv),
+                    timeout=5.0,
+                )
+            except BaseException:
+                # Cancelling or timing out during `engine.analysis()` handshake can
+                # leave python-chess's UciProtocol waiting on a cancelled future
+                # (`InvalidStateError` in `_readyok`), wedging all future commands.
+                # Reset the explorer subprocess so the next caller gets a clean engine.
+                await self._reset_explorer_unlocked()
+                raise
+
+            try:
+                with analysis:
+                    async for info in analysis:
+                        if self._preempt_waiters > 0:
+                            break
+                        mpv = int(info.get("multipv") or 1)
+                        if "score" not in info or "pv" not in info:
+                            continue
+                        lines_by_idx[mpv] = _pv_to_dict(board, info)
+                        cur_depth = int(info.get("depth") or 0)
+                        last_nps = int(info.get("nps") or last_nps)
+                        last_nodes = int(info.get("nodes") or last_nodes)
+                        # Emit whenever we have a fresh complete depth snapshot or depth advances
+                        if cur_depth >= last_depth and (
+                            mpv == actual_multipv or len(lines_by_idx) == 1
+                        ):
+                            last_depth = cur_depth
+                            ordered = [lines_by_idx[k] for k in sorted(lines_by_idx)]
+                            yield {
+                                "fen": fen,
+                                "depth": cur_depth,
+                                "nps": last_nps,
+                                "nodes": last_nodes,
+                                "lines": ordered,
+                                "game_over": False,
+                            }
+            except (chess.engine.EngineError, asyncio.InvalidStateError):
+                await self._reset_explorer_unlocked()
+                raise
 
     async def shutdown(self) -> None:
         for attr_engine, attr_transport in (

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { wsUrl } from "../api";
 import type { PvLine } from "../types";
-import { formatEval, formatNps } from "../utils/chess";
+import { formatEval, formatNps, isWhiteWinning } from "../utils/chess";
 
 interface EnginePanelProps {
   fen: string;
@@ -39,32 +39,56 @@ export function EnginePanel({
       return;
     }
 
-    const ws = new WebSocket(wsUrl("/ws/explore"));
-    wsRef.current = ws;
-    setError(null);
+    let closedByEffect = false;
+    let retryTimer: number | null = null;
 
-    ws.onopen = () => {
-      ws.send(JSON.stringify({ action: "analyze", fen: fenRef.current, multipv: 3 }));
-    };
-    ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data);
-        if (msg.error) {
-          setError(String(msg.error));
-          return;
+    const connect = () => {
+      if (closedByEffect) return;
+      const ws = new WebSocket(wsUrl("/ws/explore"));
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        setError(null);
+        ws.send(JSON.stringify({ action: "analyze", fen: fenRef.current, multipv: 3 }));
+      };
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.error) {
+            setError(String(msg.error));
+            return;
+          }
+          if (msg.fen !== fenRef.current) return;
+          setDepth(msg.depth || 0);
+          setNps(msg.nps || 0);
+          setLines(msg.lines || []);
+        } catch {
+          // ignore
         }
-        if (msg.fen !== fenRef.current) return;
-        setDepth(msg.depth || 0);
-        setNps(msg.nps || 0);
-        setLines(msg.lines || []);
-      } catch {
-        // ignore
-      }
+      };
+      ws.onerror = () => setError("Live engine connection error.");
+      ws.onclose = () => {
+        if (wsRef.current === ws) {
+          wsRef.current = null;
+        }
+        if (!closedByEffect) {
+          retryTimer = window.setTimeout(() => {
+            retryTimer = null;
+            connect();
+          }, 1500);
+        }
+      };
     };
-    ws.onerror = () => setError("Live engine connection error.");
+
+    connect();
 
     return () => {
-      ws.close();
+      closedByEffect = true;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      wsRef.current?.close();
       wsRef.current = null;
     };
     // Reconnect/stream cleanly per enabled state; FEN changes reuse open socket below
@@ -116,12 +140,9 @@ export function EnginePanel({
         {enabled &&
           lines.map((ln, idx) => {
             const scoreStr = formatEval(ln.eval_cp, ln.mate_in);
-            const isPos =
-              (ln.mate_in !== null && ln.mate_in > 0) ||
-              (ln.mate_in === null && (ln.eval_cp ?? 0) >= 0);
-            const isNeg =
-              (ln.mate_in !== null && ln.mate_in < 0) ||
-              (ln.mate_in === null && (ln.eval_cp ?? 0) < -5);
+            const whiteWinning = isWhiteWinning(ln.eval_cp, ln.mate_in);
+            const isPos = whiteWinning;
+            const isNeg = !whiteWinning && (ln.mate_in !== null || (ln.eval_cp ?? 0) < -5);
             return (
               <div
                 key={idx}

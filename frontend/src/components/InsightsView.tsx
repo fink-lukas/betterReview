@@ -15,18 +15,24 @@ interface InsightsViewProps {
 function TrendChart({
   data,
   mode,
+  onSelectGame,
 }: {
   data: InsightsResponse["trends"];
   mode: "fide" | "accuracy";
+  onSelectGame?: (gameId: string) => void;
 }) {
   const vals = data
     .map((d, i) => ({
       i,
+      game_id: d.game_id,
       v: mode === "fide" ? d.est_fide : d.accuracy,
       date: d.date,
       opp: d.opponent,
     }))
-    .filter((x): x is { i: number; v: number; date: string; opp: string } => x.v !== null && x.v !== undefined);
+    .filter(
+      (x): x is { i: number; game_id: string; v: number; date: string; opp: string } =>
+        x.v !== null && x.v !== undefined
+    );
 
   if (vals.length < 2) {
     return (
@@ -79,12 +85,14 @@ function TrendChart({
           key={idx}
           cx={xOf(idx)}
           cy={yOf(p.v)}
-          r={3}
+          r={3.5}
           fill="#81b64c"
           stroke="#272522"
           strokeWidth={1.2}
+          style={{ cursor: onSelectGame ? "pointer" : undefined }}
+          onClick={() => onSelectGame?.(p.game_id)}
         >
-          <title>{`${p.date || ""} vs ${p.opp}: ${mode === "fide" ? `${p.v} FIDE` : `${p.v.toFixed(1)}%`}`}</title>
+          <title>{`${p.date || ""} vs ${p.opp}: ${mode === "fide" ? `${p.v} FIDE` : `${p.v.toFixed(1)}%`} — Click to open game`}</title>
         </circle>
       ))}
     </svg>
@@ -307,7 +315,11 @@ export function InsightsView({ settings, onOpenGame, onOpenStudies, refreshToken
                 </button>
               </div>
             </div>
-            <TrendChart data={data.trends} mode={trendMode} />
+            <TrendChart
+              data={data.trends}
+              mode={trendMode}
+              onSelectGame={(gid) => onOpenGame(gid)}
+            />
           </div>
 
           <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -395,6 +407,7 @@ export function InsightsView({ settings, onOpenGame, onOpenStudies, refreshToken
           <div style={{ padding: "12px 16px 8px", borderBottom: "1px solid var(--border)" }}>
             <span className="section-label" style={{ marginBottom: 0 }}>Opening Repertoire Breakdown</span>
           </div>
+          <div className="table-scroll">
           <table className="data-table">
             <thead>
               <tr>
@@ -444,6 +457,7 @@ export function InsightsView({ settings, onOpenGame, onOpenStudies, refreshToken
               })}
             </tbody>
           </table>
+          </div>
         </div>
 
         {/* Endgame Breakdown Table */}
@@ -457,6 +471,7 @@ export function InsightsView({ settings, onOpenGame, onOpenStudies, refreshToken
                 </button>
               )}
             </div>
+            <div className="table-scroll">
             <table className="data-table">
               <thead>
                 <tr>
@@ -487,6 +502,7 @@ export function InsightsView({ settings, onOpenGame, onOpenStudies, refreshToken
                 ))}
               </tbody>
             </table>
+            </div>
           </div>
         )}
 
@@ -498,6 +514,7 @@ export function InsightsView({ settings, onOpenGame, onOpenStudies, refreshToken
                 Personal Blunder Drills ({unsolvedCount} unsolved / {data.blunder_drills.length} total)
               </span>
             </div>
+            <div className="table-scroll">
             <table className="data-table">
               <thead>
                 <tr>
@@ -506,7 +523,7 @@ export function InsightsView({ settings, onOpenGame, onOpenStudies, refreshToken
                   <th>Drop</th>
                   <th>Opponent</th>
                   <th>Status</th>
-                  <th style={{ textAlign: "right", width: 140 }}>Action</th>
+                  <th style={{ textAlign: "right", width: 130 }}>Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -536,7 +553,7 @@ export function InsightsView({ settings, onOpenGame, onOpenStudies, refreshToken
                         >
                           Drill
                         </button>
-                        <button className="btn btn-sm btn-ghost" onClick={() => onOpenGame(d.game_id)}>
+                        <button className="btn btn-sm btn-ghost" onClick={() => onOpenGame(d.game_id, d.ply)}>
                           Game
                         </button>
                       </div>
@@ -545,6 +562,7 @@ export function InsightsView({ settings, onOpenGame, onOpenStudies, refreshToken
                 ))}
               </tbody>
             </table>
+            </div>
           </div>
         )}
       </div>

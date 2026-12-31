@@ -226,7 +226,7 @@ def query_position(
         JOIN games g ON g.id = ot.game_id
         LEFT JOIN plies p ON p.game_id = ot.game_id AND p.ply = ot.ply
         WHERE ot.position_key = ? AND {where_sql}
-        ORDER BY COALESCE(g.played_at, g.date, g.created_at) DESC
+        ORDER BY COALESCE(g.played_at, REPLACE(g.date, '.', '-'), g.created_at) DESC
     """
     with get_conn() as conn:
         rows = conn.execute(sql, [pos_key, *where_params]).fetchall()
@@ -322,8 +322,13 @@ def query_position(
                 "analyzed_count": 0,
                 "mistake_count": 0,
                 "book_name": book_hit[1] if book_hit else None,
+                "seen_games": set(),
             }
             move_buckets[uci] = mb
+
+        if gid in mb["seen_games"]:
+            continue
+        mb["seen_games"].add(gid)
 
         mb["games"] += 1
         if is_ww:
@@ -491,7 +496,7 @@ def query_subtree(
                 ph = ",".join("?" for _ in chunk)
                 sql = f"""
                     SELECT
-                        ot.position_key, ot.next_position_key, ot.move_uci, ot.move_san, ot.side,
+                        ot.game_id, ot.position_key, ot.next_position_key, ot.move_uci, ot.move_san, ot.side,
                         g.white, g.black, g.result, p.eval_cp
                     FROM opening_transitions ot
                     JOIN games g ON g.id = ot.game_id
@@ -502,6 +507,7 @@ def query_subtree(
                 for r in rows:
                     pk = r["position_key"]
                     uci = r["move_uci"]
+                    gid = r["game_id"]
                     edge = adj[pk].get(uci)
                     if edge is None:
                         edge = {
@@ -514,8 +520,12 @@ def query_subtree(
                             "draws": 0,
                             "losses": 0,
                             "evals_white": [],
+                            "seen_games": set(),
                         }
                         adj[pk][uci] = edge
+                    if gid in edge["seen_games"]:
+                        continue
+                    edge["seen_games"].add(gid)
                     edge["games"] += 1
                     side_pov = _game_side_for_perspective(r, players, norm_persp)
                     res = r["result"]

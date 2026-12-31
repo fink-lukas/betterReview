@@ -15,7 +15,7 @@ export const CLASS_META: Record<Classification, ClassMeta> = {
   good: { label: "Good", symbol: "✓", color: "#7f9468", textColor: "#ffffff" },
   book: { label: "Book", symbol: "📖", color: "#a88865", textColor: "#ffffff" },
   inaccuracy: { label: "Inaccuracy", symbol: "?!", color: "#f7c631", textColor: "#1a1a1a" },
-  miss: { label: "Miss", symbol: "✕", color: "#e58f2a", textColor: "#ffffff" },
+  miss: { label: "Miss", symbol: "✕", color: "#ff7769", textColor: "#ffffff" },
   mistake: { label: "Mistake", symbol: "?", color: "#e58f2a", textColor: "#ffffff" },
   blunder: { label: "Blunder", symbol: "??", color: "#ca3431", textColor: "#ffffff" },
 };

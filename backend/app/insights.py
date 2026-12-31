@@ -65,7 +65,7 @@ def compute_insights(
     if environment and environment in ("online", "otb"):
         query += " AND environment = ?"
         params.append(environment)
-    query += " ORDER BY COALESCE(played_at, date, created_at) ASC, created_at ASC"
+    query += " ORDER BY COALESCE(played_at, REPLACE(date, '.', '-'), created_at) ASC, created_at ASC"
 
     with get_conn() as conn:
         game_rows = conn.execute(query, params).fetchall()

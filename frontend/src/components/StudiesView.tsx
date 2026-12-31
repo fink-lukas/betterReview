@@ -66,6 +66,23 @@ export function StudiesView({
   const [selectedEndgame, setSelectedEndgame] = useState<EndgameStudyCard | null>(null);
   const [selectedTactic, setSelectedTactic] = useState<TacticStudyCard | null>(null);
 
+  const boardPaneRef = useRef<HTMLDivElement | null>(null);
+  const [boardSize, setBoardSize] = useState(480);
+
+  useEffect(() => {
+    const el = boardPaneRef.current;
+    if (!el) return;
+    const measure = () => {
+      const w = el.clientWidth - 48;
+      const h = el.clientHeight - 165;
+      setBoardSize(Math.max(300, Math.min(620, Math.floor(Math.min(w, h)))));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
   useEffect(() => {
     setSubTab(initialTab);
   }, [initialTab]);
@@ -78,7 +95,12 @@ export function StudiesView({
         environment: envFilter,
         due_only: dueOnly,
       })
-      .then((res) => setData(res))
+      .then((res) => {
+        setData(res);
+        setSelectedOpening((prev) => prev || res.opening_studies[0] || null);
+        setSelectedEndgame((prev) => prev || res.endgame_studies[0] || null);
+        setSelectedTactic((prev) => prev || res.tactic_drills[0] || null);
+      })
       .catch((err) => onToast((err as Error).message, true))
       .finally(() => setLoading(false));
   }, [player, envFilter, dueOnly, onToast]);
@@ -127,12 +149,13 @@ export function StudiesView({
     };
   }, [selectedOpening]);
 
-  const handleOpeningMove = async (from: string, to: string) => {
+  const handleOpeningMove = async (from: string, to: string, promo?: "q" | "r" | "b" | "n") => {
     if (!selectedOpening) return;
     const step = selectedOpening.training_line[opStepIdx];
     const ch = new Chess(opFen);
     const piece = ch.get(from as Square);
-    const promotion = piece?.type === "p" && (to[1] === "8" || to[1] === "1") ? "q" : undefined;
+    const promotion =
+      promo || (piece?.type === "p" && (to[1] === "8" || to[1] === "1") ? "q" : undefined);
     let mv;
     try {
       mv = ch.move({ from, to, promotion });
@@ -145,6 +168,7 @@ export function StudiesView({
     setOpFen(ch.fen());
     setOpLastMove([mv.from, mv.to]);
     setOpStatus("checking");
+    setOpFeedback(`Checking ${mv.san} with Stockfish...`);
 
     try {
       const res = await api.checkOpeningMove({
@@ -155,7 +179,6 @@ export function StudiesView({
       if (res.verdict === "best" || res.verdict === "excellent" || res.win_drop <= 2.5) {
         playSuccessSound(settings.sound_enabled);
         setOpHint(null);
-        // Auto-play opponent response if training line continues
         const oppStep = selectedOpening.training_line[opStepIdx + 1];
         const nextUserStep = selectedOpening.training_line[opStepIdx + 2];
         if (oppStep && oppStep.role === "opponent" && nextUserStep && uci === step?.uci) {
@@ -192,9 +215,11 @@ export function StudiesView({
         }, 700);
       }
     } catch (err) {
-      setOpStatus("wrong");
-      setOpFeedback((err as Error).message);
       setOpFen(prevFen);
+      setOpLastMove(null);
+      setOpStatus("idle");
+      setOpFeedback(`Engine check failed: ${(err as Error).message}`);
+      onToast((err as Error).message, true);
     }
   };
 
@@ -205,6 +230,8 @@ export function StudiesView({
   const [egStatus, setEgStatus] = useState<"idle" | "checking" | "complete" | "mistake">("idle");
   const [egFeedback, setEgFeedback] = useState("");
   const [egHint, setEgHint] = useState<string | null>(null);
+  const [egUsedHint, setEgUsedHint] = useState(false);
+  const [egHintLoading, setEgHintLoading] = useState(false);
   const [egDifficulty, setEgDifficulty] = useState<"club" | "strong" | "max">("strong");
   const [egUserMoves, setEgUserMoves] = useState(0);
   const [egMistakes, setEgMistakes] = useState(0);
@@ -221,17 +248,39 @@ export function StudiesView({
         : "Goal: Hold the draw / best defense."
     );
     setEgHint(null);
+    setEgUsedHint(false);
+    setEgHintLoading(false);
     setEgUserMoves(0);
     setEgMistakes(0);
   }, [selectedEndgame]);
 
   const egCur = egHistory[egHistory.length - 1];
 
-  const handleEndgameMove = async (from: string, to: string) => {
+  const handleEndgameHint = async () => {
+    if (!egCur || egHintLoading) return;
+    setEgHintLoading(true);
+    setEgUsedHint(true);
+    try {
+      const res = await api.endgameHint(egCur.fen);
+      if (res.best_uci) {
+        setEgHint(res.best_uci);
+        setEgFeedback(`Hint (${res.source}): consider ${res.best_san || res.best_uci}.`);
+      } else {
+        onToast("No hint available for this position.", true);
+      }
+    } catch (err) {
+      onToast((err as Error).message, true);
+    } finally {
+      setEgHintLoading(false);
+    }
+  };
+
+  const handleEndgameMove = async (from: string, to: string, promo?: "q" | "r" | "b" | "n") => {
     if (!selectedEndgame || !egCur) return;
     const ch = new Chess(egCur.fen);
     const piece = ch.get(from as Square);
-    const promotion = piece?.type === "p" && (to[1] === "8" || to[1] === "1") ? "q" : undefined;
+    const promotion =
+      promo || (piece?.type === "p" && (to[1] === "8" || to[1] === "1") ? "q" : undefined);
     let mv;
     try {
       mv = ch.move({ from, to, promotion });
@@ -251,6 +300,7 @@ export function StudiesView({
         user_uci: uci,
         objective: selectedEndgame.objective,
         difficulty: egDifficulty,
+        moves_played: egUserMoves,
       });
       setEgEval({ cp: res.eval_cp, mate: res.mate_in });
       setEgTablebase(res.tablebase);
@@ -270,8 +320,7 @@ export function StudiesView({
 
       playMoveSound({ san: res.user_san, enabled: settings.sound_enabled });
       setEgHint(null);
-      const nextCount = egUserMoves + 1;
-      setEgUserMoves(nextCount);
+      setEgUserMoves((c) => c + 1);
 
       if (res.study_complete || res.game_over) {
         setEgStatus("complete");
@@ -280,7 +329,7 @@ export function StudiesView({
         await api.recordStudyReview({
           game_id: selectedEndgame.game_id,
           ply: selectedEndgame.ply,
-          outcome: egMistakes === 0 ? "clean" : "retry",
+          outcome: egMistakes === 0 && !egUsedHint ? "clean" : "retry",
           card_type: "endgame",
         });
         loadStudies();
@@ -296,6 +345,9 @@ export function StudiesView({
         setEgStatus("idle");
         setEgFeedback(res.reason);
         playMoveSound({ san: res.reply_san, enabled: settings.sound_enabled });
+      } else {
+        setEgStatus("idle");
+        setEgFeedback(res.reason || "Move accepted.");
       }
     } catch (err) {
       setEgHistory(prevHist);
@@ -322,11 +374,12 @@ export function StudiesView({
     setTacMistakes(0);
   }, [selectedTactic]);
 
-  const handleTacticMove = async (from: string, to: string) => {
+  const handleTacticMove = async (from: string, to: string, promo?: "q" | "r" | "b" | "n") => {
     if (!selectedTactic) return;
     const ch = new Chess(selectedTactic.fen_before);
     const piece = ch.get(from as Square);
-    const promotion = piece?.type === "p" && (to[1] === "8" || to[1] === "1") ? "q" : undefined;
+    const promotion =
+      promo || (piece?.type === "p" && (to[1] === "8" || to[1] === "1") ? "q" : undefined);
     let mv;
     try {
       mv = ch.move({ from, to, promotion });
@@ -352,6 +405,7 @@ export function StudiesView({
       return;
     }
     setTacStatus("checking");
+    setTacFeedback(`Checking ${mv.san} with Stockfish...`);
     try {
       const res = await api.evaluateMove(selectedTactic.fen_before, uci, 16);
       if (res.verdict === "best" || res.verdict === "excellent") {
@@ -377,12 +431,14 @@ export function StudiesView({
         }, 700);
       }
     } catch (err) {
-      setTacStatus("wrong");
-      setTacFeedback((err as Error).message);
+      setTacFen(selectedTactic.fen_before);
+      setTacLastMove(null);
+      setTacStatus("idle");
+      setTacFeedback(`Engine check failed: ${(err as Error).message}`);
+      onToast((err as Error).message, true);
     }
   };
 
-  // Memoized legal dests & shapes for whichever board is active
   const opLegal = useMemo(() => (opFen ? getLegalDests(opFen) : null), [opFen]);
   const opShapes = useMemo<DrawShape[]>(() => {
     if (!opHint) return [];
@@ -407,426 +463,353 @@ export function StudiesView({
   const summary = data?.summary;
 
   return (
-    <div className="page-scroll">
-      <div className="page-inner">
-        {/* Header Summary Strip */}
-        <div className="metric-strip" style={{ gridTemplateColumns: "repeat(3, 1fr)" }}>
-          <div className="metric-tile">
-            <span className="metric-label">Due for Review</span>
-            <span className="metric-value num">{summary?.due ?? 0}</span>
-            <span className="metric-sub num">of {summary?.total ?? 0} study cards</span>
-          </div>
-          <div className="metric-tile">
-            <span className="metric-label">Solved</span>
-            <span className="metric-value num">{summary?.solved ?? 0}</span>
-            <span className="metric-sub">SM-2 spaced repetition</span>
-          </div>
-          <div className="metric-tile">
-            <span className="metric-label">Mastery</span>
-            <span className="metric-value num">{(summary?.mastery_pct ?? 0).toFixed(0)}%</span>
-            <span className="metric-sub">Opening · Endgame · Tactics</span>
-          </div>
+    <div className="studies-layout">
+      {/* Compact Top Control Bar */}
+      <div
+        style={{
+          padding: "8px 14px",
+          borderBottom: "1px solid var(--border)",
+          background: "#21201d",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 10,
+          flexWrap: "wrap",
+        }}
+      >
+        <div className="tab-strip" style={{ borderBottom: "none" }}>
+          <button className={subTab === "opening" ? "active" : ""} style={{ padding: "5px 12px" }} onClick={() => setSubTab("opening")}>
+            Opening Studies ({openingList.length})
+          </button>
+          <button className={subTab === "endgame" ? "active" : ""} style={{ padding: "5px 12px" }} onClick={() => setSubTab("endgame")}>
+            Endgame Studies ({endgameList.length})
+          </button>
+          <button className={subTab === "tactic" ? "active" : ""} style={{ padding: "5px 12px" }} onClick={() => setSubTab("tactic")}>
+            Tactical Blunders ({tacticList.length})
+          </button>
         </div>
 
-        {/* Sub-tabs & Filters */}
-        <div className="toolbar-row">
-          <div className="tab-strip" style={{ borderBottom: "none" }}>
-            <button className={subTab === "opening" ? "active" : ""} onClick={() => setSubTab("opening")}>
-              Opening Studies ({openingList.length})
-            </button>
-            <button className={subTab === "endgame" ? "active" : ""} onClick={() => setSubTab("endgame")}>
-              Endgame Studies ({endgameList.length})
-            </button>
-            <button className={subTab === "tactic" ? "active" : ""} onClick={() => setSubTab("tactic")}>
-              Tactical Blunders ({tacticList.length})
-            </button>
-          </div>
-          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-            <input
-              className="input"
-              style={{ width: 150, padding: "5px 8px" }}
-              placeholder={settings.my_usernames[0] ? `Default: ${settings.my_usernames[0]}` : "Player name"}
-              value={player}
-              onChange={(e) => setPlayer(e.target.value)}
-            />
-            <select className="select" style={{ padding: "5px 8px" }} value={envFilter} onChange={(e) => setEnvFilter(e.target.value)}>
-              <option value="all">Online + OTB</option>
-              <option value="online">Online only</option>
-              <option value="otb">OTB only</option>
-            </select>
-            <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, cursor: "pointer" }}>
-              <input type="checkbox" checked={dueOnly} onChange={(e) => setDueOnly(e.target.checked)} />
-              Due only
-            </label>
-          </div>
+        <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", fontSize: 12 }}>
+          <span className="status-pill busy num">{summary?.due ?? 0} due</span>
+          <span className="status-pill done num">{summary?.solved ?? 0} / {summary?.total ?? 0} solved ({(summary?.mastery_pct ?? 0).toFixed(0)}%)</span>
+          <input
+            className="input"
+            style={{ width: 135, padding: "4px 7px" }}
+            placeholder={settings.my_usernames[0] ? settings.my_usernames[0] : "Player"}
+            value={player}
+            onChange={(e) => setPlayer(e.target.value)}
+          />
+          <select className="select" style={{ padding: "4px 7px" }} value={envFilter} onChange={(e) => setEnvFilter(e.target.value)}>
+            <option value="all">Online + OTB</option>
+            <option value="online">Online</option>
+            <option value="otb">OTB</option>
+          </select>
+          <label style={{ display: "flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
+            <input type="checkbox" checked={dueOnly} onChange={(e) => setDueOnly(e.target.checked)} />
+            Due only
+          </label>
         </div>
+      </div>
 
-        {loading && !data && (
-          <div style={{ color: "var(--text-muted)", padding: 24, textAlign: "center" }}>Loading studies...</div>
-        )}
+      {/* Pinned Board (Left) + Independently Scrollable List (Right) */}
+      <div className="studies-split">
+        <div className="studies-board-pane" ref={boardPaneRef}>
+          {loading && !data && (
+            <div style={{ color: "var(--text-muted)" }}>Loading studies...</div>
+          )}
 
-        {/* 1. OPENING STUDIES */}
-        {subTab === "opening" && (
-          <div className="two-col-grid" style={{ gridTemplateColumns: selectedOpening ? "440px 1fr" : "1fr" }}>
-            {selectedOpening && opLegal && (
-              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <strong>{selectedOpening.eco} · {selectedOpening.opening_name}</strong>
-                  <button className="btn btn-sm btn-ghost" onClick={() => setSelectedOpening(null)}>Close</button>
-                </div>
-                <ChessBoard
-                  fen={opFen || selectedOpening.fen_before}
-                  size={400}
-                  orientation={selectedOpening.side}
-                  theme={settings.board_theme}
-                  lastMove={opLastMove}
-                  check={opLegal.inCheck}
-                  shapes={opShapes}
-                  interactive={opStatus === "idle"}
-                  turnColor={opLegal.turn}
-                  movableDests={opLegal.dests}
-                  onMove={handleOpeningMove}
-                />
-                <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>{selectedOpening.context}</div>
-                {opFeedback && (
-                  <div className={`retry-banner ${opStatus === "wrong" ? "warn" : ""}`}>{opFeedback}</div>
-                )}
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                  {opStatus !== "solved" && (
-                    <button
-                      className="btn btn-sm"
-                      onClick={() => {
-                        const target = selectedOpening.training_line[opStepIdx]?.uci || selectedOpening.best_uci;
-                        setOpHint(target);
-                      }}
-                    >
-                      <Lightbulb size={13} />
-                      Hint
-                    </button>
-                  )}
+          {subTab === "opening" && selectedOpening && opLegal && (
+            <div style={{ width: boardSize, display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8 }}>
+                <strong>{selectedOpening.eco} · {selectedOpening.opening_name}</strong>
+                <span className="num" style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                  {selectedOpening.side === "white" ? "White" : "Black"} to move
+                </span>
+              </div>
+              <ChessBoard
+                fen={opFen || selectedOpening.fen_before}
+                size={boardSize}
+                orientation={selectedOpening.side}
+                theme={settings.board_theme}
+                lastMove={opLastMove}
+                check={opLegal.inCheck}
+                shapes={opShapes}
+                interactive={opStatus === "idle"}
+                turnColor={opLegal.turn}
+                movableDests={opLegal.dests}
+                onMove={handleOpeningMove}
+              />
+              <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>{selectedOpening.context}</div>
+              {opFeedback && <div className={`retry-banner ${opStatus === "wrong" ? "warn" : ""}`}>{opFeedback}</div>}
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                {opStatus !== "solved" && (
                   <button
                     className="btn btn-sm"
-                    onClick={() => {
-                      setOpStepIdx(0);
-                      setOpFen(selectedOpening.fen_before);
-                      setOpLastMove(null);
-                      setOpStatus("idle");
-                      setOpHint(null);
-                      setOpFeedback("");
-                    }}
+                    onClick={() => setOpHint(selectedOpening.training_line[opStepIdx]?.uci || selectedOpening.best_uci)}
                   >
-                    <RotateCcw size={13} />
-                    Restart
+                    <Lightbulb size={13} /> Hint
                   </button>
-                  <button className="btn btn-sm btn-ghost" onClick={() => onOpenGame(selectedOpening.game_id, selectedOpening.ply)}>
-                    Open Game
-                  </button>
-                </div>
-              </div>
-            )}
-
-            <div className="card" style={{ padding: 0, overflow: "hidden" }}>
-              {openingList.length === 0 ? (
-                <div style={{ color: "var(--text-dim)", padding: 24, textAlign: "center" }}>
-                  No recurring opening mistakes found. Analyze more games to generate custom opening drills.
-                </div>
-              ) : (
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Opening</th>
-                      <th>Mistake</th>
-                      <th>Impact</th>
-                      <th>Status</th>
-                      <th style={{ textAlign: "right", width: 90 }}>Action</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {openingList.map((s) => (
-                      <tr key={s.position_key} style={{ background: selectedOpening?.position_key === s.position_key ? "#312e2a" : undefined }}>
-                        <td>
-                          <div style={{ fontWeight: 600 }}>
-                            <span style={{ color: "var(--text-dim)", marginRight: 5 }}>{s.eco}</span>
-                            {s.opening_name}
-                          </div>
-                          <div className="num" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                            Move {s.move_number}{s.side === "white" ? "." : "..."} · {s.occurrences}x · -{s.avg_win_drop.toFixed(1)}% avg
-                          </div>
-                        </td>
-                        <td style={{ color: "#e58f2a", fontWeight: 700 }}>{s.common_mistake_san}</td>
-                        <td className="num" style={{ fontWeight: 700 }}>{s.impact_score.toFixed(1)}</td>
-                        <td>
-                          <span className={`status-pill num ${s.solved && !s.is_due ? "done" : ""}`}>
-                            {formatDueBadge(s.is_due, s.interval_days)}
-                          </span>
-                        </td>
-                        <td style={{ textAlign: "right" }}>
-                          <button className="btn btn-sm btn-primary" onClick={() => setSelectedOpening(s)}>
-                            Drill
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* 2. ENDGAME STUDIES */}
-        {subTab === "endgame" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            {endgameCategories.length > 0 && (
-              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                )}
                 <button
-                  className={`btn btn-sm ${egFilter === "all" ? "btn-primary" : ""}`}
-                  onClick={() => setEgFilter("all")}
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setOpStepIdx(0); setOpFen(selectedOpening.fen_before); setOpLastMove(null);
+                    setOpStatus("idle"); setOpHint(null); setOpFeedback("");
+                  }}
                 >
-                  All Endgames
+                  <RotateCcw size={13} /> Restart
                 </button>
-                {endgameCategories.map(([k, label]) => (
-                  <button
-                    key={k}
-                    className={`btn btn-sm ${egFilter === k ? "btn-primary" : ""}`}
-                    onClick={() => setEgFilter(k)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            <div className="two-col-grid" style={{ gridTemplateColumns: selectedEndgame ? "440px 1fr" : "1fr" }}>
-              {selectedEndgame && egCur && egLegal && (
-                <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                    <span className={`status-pill ${selectedEndgame.objective === "convert" ? "done" : "busy"}`}>
-                      Goal: {selectedEndgame.objective === "convert" ? "Convert Winning Endgame" : "Hold the Draw"}
-                    </span>
-                    <button className="btn btn-sm btn-ghost" onClick={() => setSelectedEndgame(null)}>Close</button>
-                  </div>
-                  <ChessBoard
-                    fen={egCur.fen}
-                    size={400}
-                    orientation={selectedEndgame.side}
-                    theme={settings.board_theme}
-                    lastMove={egCur.lastMove}
-                    check={egLegal.inCheck}
-                    shapes={egShapes}
-                    interactive={egStatus === "idle"}
-                    turnColor={egLegal.turn}
-                    movableDests={egLegal.dests}
-                    onMove={handleEndgameMove}
-                  />
-                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "var(--text-muted)" }} className="num">
-                    <span>
-                      Moves played: {egUserMoves} · Eval: {formatEval(egEval.cp, egEval.mate)}
-                    </span>
-                    {egTablebase?.available && (
-                      <span className="status-pill done">
-                        TB ({egTablebase.source}): {egTablebase.category}
-                      </span>
-                    )}
-                  </div>
-                  {egFeedback && (
-                    <div className={`retry-banner ${egStatus === "mistake" ? "warn" : ""}`}>{egFeedback}</div>
-                  )}
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                    <select className="select" style={{ padding: "4px 6px" }} value={egDifficulty} onChange={(e) => setEgDifficulty(e.target.value as "club" | "strong" | "max")}>
-                      <option value="club">Club (d10)</option>
-                      <option value="strong">Strong (d14)</option>
-                      <option value="max">Max (d18)</option>
-                    </select>
-                    <button className="btn btn-sm" onClick={() => setEgHint(selectedEndgame.best_uci)}>
-                      <Lightbulb size={13} />
-                      Hint
-                    </button>
-                    <button
-                      className="btn btn-sm"
-                      disabled={egHistory.length <= 1}
-                      onClick={() => {
-                        setEgHistory((h) => h.slice(0, Math.max(1, h.length - 2)));
-                        setEgStatus("idle");
-                      }}
-                    >
-                      <Undo2 size={13} />
-                      Undo
-                    </button>
-                    <button
-                      className="btn btn-sm"
-                      onClick={() => {
-                        setEgHistory([{ fen: selectedEndgame.fen_before, lastMove: null, san: "Start" }]);
-                        setEgUserMoves(0);
-                        setEgStatus("idle");
-                        setEgHint(null);
-                      }}
-                    >
-                      <RotateCcw size={13} />
-                      Restart
-                    </button>
-                    <button
-                      className="btn btn-sm btn-primary"
-                      onClick={async () => {
-                        await api.recordStudyReview({
-                          game_id: selectedEndgame.game_id,
-                          ply: selectedEndgame.ply,
-                          outcome: egMistakes === 0 && egUserMoves > 0 ? "clean" : egUserMoves > 0 ? "retry" : "fail",
-                          card_type: "endgame",
-                        });
-                        onToast("Endgame study recorded.");
-                        loadStudies();
-                      }}
-                    >
-                      <Check size={13} />
-                      Finish
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              <div className="card" style={{ padding: 0, overflow: "hidden" }}>
-                {endgameList.length === 0 ? (
-                  <div style={{ color: "var(--text-dim)", padding: 24, textAlign: "center" }}>
-                    No critical endgame mistakes found yet.
-                  </div>
-                ) : (
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th>Endgame</th>
-                        <th>Objective</th>
-                        <th>Played</th>
-                        <th>Drop</th>
-                        <th>Status</th>
-                        <th style={{ textAlign: "right", width: 90 }}>Action</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {endgameList.map((e) => (
-                        <tr key={`${e.game_id}-${e.ply}`} style={{ background: selectedEndgame?.game_id === e.game_id && selectedEndgame?.ply === e.ply ? "#312e2a" : undefined }}>
-                          <td>
-                            <div style={{ fontWeight: 600 }}>{e.endgame_label}</div>
-                            <div className="num" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                              vs {e.opponent} · {e.date}
-                            </div>
-                          </td>
-                          <td>
-                            <span className={`status-pill ${e.objective === "convert" ? "done" : "busy"}`}>
-                              {e.objective === "convert" ? "Convert" : "Defend"}
-                            </span>
-                          </td>
-                          <td style={{ color: "#ca3431", fontWeight: 700 }}>{e.played_san}</td>
-                          <td className="num">-{e.win_drop.toFixed(1)}%</td>
-                          <td>
-                            <span className={`status-pill num ${e.solved && !e.is_due ? "done" : ""}`}>
-                              {formatDueBadge(e.is_due, e.interval_days)}
-                            </span>
-                          </td>
-                          <td style={{ textAlign: "right" }}>
-                            <button className="btn btn-sm btn-primary" onClick={() => setSelectedEndgame(e)}>
-                              Play Out
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                )}
+                <button className="btn btn-sm btn-ghost" onClick={() => onOpenGame(selectedOpening.game_id, selectedOpening.ply)}>
+                  Open Game
+                </button>
               </div>
             </div>
-          </div>
-        )}
+          )}
 
-        {/* 3. TACTICAL BLUNDERS */}
-        {subTab === "tactic" && (
-          <div className="two-col-grid" style={{ gridTemplateColumns: selectedTactic ? "440px 1fr" : "1fr" }}>
-            {selectedTactic && tacLegal && (
-              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <strong>{selectedTactic.side === "white" ? "White" : "Black"} to move</strong>
-                  <button className="btn btn-sm btn-ghost" onClick={() => setSelectedTactic(null)}>Close</button>
-                </div>
-                <ChessBoard
-                  fen={tacFen || selectedTactic.fen_before}
-                  size={400}
-                  orientation={selectedTactic.side}
-                  theme={settings.board_theme}
-                  lastMove={tacLastMove}
-                  check={tacLegal.inCheck}
-                  shapes={tacShapes}
-                  interactive={tacStatus !== "solved" && tacStatus !== "checking"}
-                  turnColor={tacLegal.turn}
-                  movableDests={tacLegal.dests}
-                  onMove={handleTacticMove}
-                />
-                <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
-                  vs <strong>{selectedTactic.opponent}</strong> ({selectedTactic.opening_name}) — you played{" "}
-                  <strong>{selectedTactic.played_san}</strong> (-{selectedTactic.win_drop.toFixed(1)}%).
-                </div>
-                {tacFeedback && (
-                  <div className={`retry-banner ${tacStatus === "wrong" ? "warn" : ""}`}>{tacFeedback}</div>
+          {subTab === "endgame" && selectedEndgame && egCur && egLegal && (
+            <div style={{ width: boardSize, display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <span className={`status-pill ${selectedEndgame.objective === "convert" ? "done" : "busy"}`}>
+                  Goal: {selectedEndgame.objective === "convert" ? "Convert Winning Endgame" : "Hold the Draw"}
+                </span>
+                <span className="num" style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                  {selectedEndgame.endgame_label} · {selectedEndgame.side === "white" ? "White" : "Black"}
+                </span>
+              </div>
+              <ChessBoard
+                fen={egCur.fen}
+                size={boardSize}
+                orientation={selectedEndgame.side}
+                theme={settings.board_theme}
+                lastMove={egCur.lastMove}
+                check={egLegal.inCheck}
+                shapes={egShapes}
+                interactive={egStatus === "idle"}
+                turnColor={egLegal.turn}
+                movableDests={egLegal.dests}
+                onMove={handleEndgameMove}
+              />
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "var(--text-muted)" }} className="num">
+                <span>Moves played: {egUserMoves} · Eval: {formatEval(egEval.cp, egEval.mate)}</span>
+                {egTablebase?.available && (
+                  <span className="status-pill done">TB ({egTablebase.source}): {egTablebase.category}</span>
                 )}
-                <div style={{ display: "flex", gap: 6 }}>
-                  {tacStatus !== "solved" && (
-                    <button className="btn btn-sm" onClick={() => setTacShowSol(true)}>
-                      Show Solution ({selectedTactic.best_san})
-                    </button>
-                  )}
-                  <button className="btn btn-sm btn-ghost" onClick={() => onOpenGame(selectedTactic.game_id, selectedTactic.ply)}>
-                    Open Game
+              </div>
+              {egFeedback && <div className={`retry-banner ${egStatus === "mistake" ? "warn" : ""}`}>{egFeedback}</div>}
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                <select className="select" style={{ padding: "4px 6px" }} value={egDifficulty} onChange={(e) => setEgDifficulty(e.target.value as "club" | "strong" | "max")}>
+                  <option value="club">Club (d10)</option>
+                  <option value="strong">Strong (d14)</option>
+                  <option value="max">Max (d18)</option>
+                </select>
+                <button className="btn btn-sm" disabled={egHintLoading} onClick={handleEndgameHint}>
+                  <Lightbulb size={13} /> {egHintLoading ? "Thinking..." : "Hint"}
+                </button>
+                <button
+                  className="btn btn-sm"
+                  disabled={egHistory.length <= 1}
+                  onClick={() => {
+                    if (egHistory.length <= 1) return;
+                    setEgHistory((h) => h.slice(0, Math.max(1, h.length - 2)));
+                    setEgUserMoves((c) => Math.max(0, c - 1));
+                    setEgHint(null);
+                    setEgStatus("idle");
+                  }}
+                >
+                  <Undo2 size={13} /> Undo
+                </button>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setEgHistory([{ fen: selectedEndgame.fen_before, lastMove: null, san: "Start" }]);
+                    setEgUserMoves(0);
+                    setEgMistakes(0);
+                    setEgUsedHint(false);
+                    setEgStatus("idle");
+                    setEgHint(null);
+                  }}
+                >
+                  <RotateCcw size={13} /> Restart
+                </button>
+                <button
+                  className="btn btn-sm btn-primary"
+                  onClick={async () => {
+                    await api.recordStudyReview({
+                      game_id: selectedEndgame.game_id,
+                      ply: selectedEndgame.ply,
+                      outcome:
+                        egMistakes === 0 && !egUsedHint && egUserMoves > 0
+                          ? "clean"
+                          : egUserMoves > 0
+                            ? "retry"
+                            : "fail",
+                      card_type: "endgame",
+                    });
+                    onToast("Endgame study recorded.");
+                    loadStudies();
+                  }}
+                >
+                  <Check size={13} /> Finish
+                </button>
+              </div>
+            </div>
+          )}
+
+          {subTab === "tactic" && selectedTactic && tacLegal && (
+            <div style={{ width: boardSize, display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8 }}>
+                <strong>{selectedTactic.side === "white" ? "White" : "Black"} to move</strong>
+                <span className="num" style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                  vs {selectedTactic.opponent} · {selectedTactic.date}
+                </span>
+              </div>
+              <ChessBoard
+                fen={tacFen || selectedTactic.fen_before}
+                size={boardSize}
+                orientation={selectedTactic.side}
+                theme={settings.board_theme}
+                lastMove={tacLastMove}
+                check={tacLegal.inCheck}
+                shapes={tacShapes}
+                interactive={tacStatus !== "solved" && tacStatus !== "checking"}
+                turnColor={tacLegal.turn}
+                movableDests={tacLegal.dests}
+                onMove={handleTacticMove}
+              />
+              <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
+                {selectedTactic.opening_name} — you played <strong>{selectedTactic.played_san}</strong> (-{selectedTactic.win_drop.toFixed(1)}%).
+              </div>
+              {tacFeedback && <div className={`retry-banner ${tacStatus === "wrong" ? "warn" : ""}`}>{tacFeedback}</div>}
+              <div style={{ display: "flex", gap: 6 }}>
+                {tacStatus !== "solved" && (
+                  <button className="btn btn-sm" onClick={() => setTacShowSol(true)}>
+                    Show Solution ({selectedTactic.best_san})
                   </button>
-                </div>
+                )}
+                <button className="btn btn-sm btn-ghost" onClick={() => onOpenGame(selectedTactic.game_id, selectedTactic.ply)}>
+                  Open Game
+                </button>
+              </div>
+            </div>
+          )}
+
+          {((subTab === "opening" && !selectedOpening) ||
+            (subTab === "endgame" && !selectedEndgame) ||
+            (subTab === "tactic" && !selectedTactic)) &&
+            !loading && (
+              <div style={{ color: "var(--text-dim)", textAlign: "center" }}>
+                No study cards match this filter yet. Analyze more games to generate custom drills.
               </div>
             )}
+        </div>
 
-            <div className="card" style={{ padding: 0, overflow: "hidden" }}>
-              {tacticList.length === 0 ? (
-                <div style={{ color: "var(--text-dim)", padding: 24, textAlign: "center" }}>
-                  No tactical blunder drills match this filter.
-                </div>
-              ) : (
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Position</th>
-                      <th>Played</th>
-                      <th>Drop</th>
-                      <th>Status</th>
-                      <th style={{ textAlign: "right", width: 90 }}>Action</th>
+        {/* Right Scrollable Study Card Queue */}
+        <aside className="studies-list-pane">
+          {subTab === "endgame" && endgameCategories.length > 0 && (
+            <div style={{ padding: "8px 10px", borderBottom: "1px solid var(--border)", display: "flex", gap: 4, flexWrap: "wrap", background: "#22201d" }}>
+              <button className={`btn btn-sm ${egFilter === "all" ? "btn-primary" : ""}`} onClick={() => setEgFilter("all")}>All</button>
+              {endgameCategories.map(([k, label]) => (
+                <button key={k} className={`btn btn-sm ${egFilter === k ? "btn-primary" : ""}`} onClick={() => setEgFilter(k)}>
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <div className="studies-list-scroll">
+            {subTab === "opening" && (
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Opening</th>
+                    <th>Played</th>
+                    <th style={{ textAlign: "right" }}>Impact</th>
+                    <th>Due</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {openingList.map((s) => (
+                    <tr
+                      key={s.position_key}
+                      style={{ cursor: "pointer", background: selectedOpening?.position_key === s.position_key ? "#312e2a" : undefined }}
+                      onClick={() => setSelectedOpening(s)}
+                    >
+                      <td>
+                        <div style={{ fontWeight: 600 }}>{s.eco} {s.opening_name}</div>
+                        <div className="num" style={{ fontSize: 11, color: "var(--text-dim)" }}>
+                          Move {s.move_number}{s.side === "white" ? "." : "..."} · {s.occurrences}x · -{s.avg_win_drop.toFixed(1)}%
+                        </div>
+                      </td>
+                      <td style={{ color: "#e58f2a", fontWeight: 700 }}>{s.common_mistake_san}</td>
+                      <td className="num" style={{ textAlign: "right", fontWeight: 700 }}>{s.impact_score.toFixed(0)}</td>
+                      <td><span className={`status-pill num ${s.solved && !s.is_due ? "done" : ""}`}>{formatDueBadge(s.is_due, s.interval_days)}</span></td>
                     </tr>
-                  </thead>
-                  <tbody>
-                    {tacticList.map((t) => (
-                      <tr key={`${t.game_id}-${t.ply}`} style={{ background: selectedTactic?.game_id === t.game_id && selectedTactic?.ply === t.ply ? "#312e2a" : undefined }}>
-                        <td>
-                          <div style={{ fontWeight: 600 }}>
-                            Move {t.move_number}{t.side === "white" ? "." : "..."} · {t.opening_name}
-                          </div>
-                          <div className="num" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                            vs {t.opponent} · {t.date}
-                          </div>
-                        </td>
-                        <td style={{ color: "#ca3431", fontWeight: 700 }}>{t.played_san}</td>
-                        <td className="num">-{t.win_drop.toFixed(1)}%</td>
-                        <td>
-                          <span className={`status-pill num ${t.solved && !t.is_due ? "done" : ""}`}>
-                            {formatDueBadge(t.is_due, t.interval_days)}
-                          </span>
-                        </td>
-                        <td style={{ textAlign: "right" }}>
-                          <button className="btn btn-sm btn-primary" onClick={() => setSelectedTactic(t)}>
-                            Drill
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
+                  ))}
+                </tbody>
+              </table>
+            )}
+
+            {subTab === "endgame" && (
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Endgame</th>
+                    <th>Goal</th>
+                    <th>Played</th>
+                    <th>Due</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {endgameList.map((e) => (
+                    <tr
+                      key={`${e.game_id}-${e.ply}`}
+                      style={{ cursor: "pointer", background: selectedEndgame?.game_id === e.game_id && selectedEndgame?.ply === e.ply ? "#312e2a" : undefined }}
+                      onClick={() => setSelectedEndgame(e)}
+                    >
+                      <td>
+                        <div style={{ fontWeight: 600 }}>{e.endgame_label}</div>
+                        <div className="num" style={{ fontSize: 11, color: "var(--text-dim)" }}>vs {e.opponent} · -{e.win_drop.toFixed(1)}%</div>
+                      </td>
+                      <td><span className={`status-pill ${e.objective === "convert" ? "done" : "busy"}`}>{e.objective === "convert" ? "Convert" : "Defend"}</span></td>
+                      <td style={{ color: "#ca3431", fontWeight: 700 }}>{e.played_san}</td>
+                      <td><span className={`status-pill num ${e.solved && !e.is_due ? "done" : ""}`}>{formatDueBadge(e.is_due, e.interval_days)}</span></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+
+            {subTab === "tactic" && (
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Position</th>
+                    <th>Played</th>
+                    <th style={{ textAlign: "right" }}>Drop</th>
+                    <th>Due</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {tacticList.map((t) => (
+                    <tr
+                      key={`${t.game_id}-${t.ply}`}
+                      style={{ cursor: "pointer", background: selectedTactic?.game_id === t.game_id && selectedTactic?.ply === t.ply ? "#312e2a" : undefined }}
+                      onClick={() => setSelectedTactic(t)}
+                    >
+                      <td>
+                        <div style={{ fontWeight: 600 }}>Move {t.move_number}{t.side === "white" ? "." : "..."} · {t.opening_name}</div>
+                        <div className="num" style={{ fontSize: 11, color: "var(--text-dim)" }}>vs {t.opponent} · {t.date}</div>
+                      </td>
+                      <td style={{ color: "#ca3431", fontWeight: 700 }}>{t.played_san}</td>
+                      <td className="num" style={{ textAlign: "right" }}>-{t.win_drop.toFixed(1)}%</td>
+                      <td><span className={`status-pill num ${t.solved && !t.is_due ? "done" : ""}`}>{formatDueBadge(t.is_due, t.interval_days)}</span></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
           </div>
-        )}
+        </aside>
       </div>
     </div>
   );

@@ -16,7 +16,10 @@ def score_to_win_pct(eval_cp: int | None, mate_in: int | None) -> float:
             return 100.0
         if mate_in < 0:
             return 0.0
-        # mate_in == 0 shouldn't happen without side info; treat as neutral
+        if eval_cp is not None and eval_cp > 0:
+            return 100.0
+        if eval_cp is not None and eval_cp < 0:
+            return 0.0
         return 50.0
     if eval_cp is None:
         return 50.0

@@ -57,6 +57,34 @@ export const api = {
       method: "POST",
       body: JSON.stringify(params),
     }),
+  bulkUpdateGames: (body: {
+    game_ids: string[];
+    environment?: "online" | "otb";
+    is_starred?: boolean;
+    add_tag?: string;
+    remove_tag?: string;
+  }) =>
+    req<{ updated: number }>("/api/games/bulk-update", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  bulkDeleteGames: (game_ids: string[]) =>
+    req<{ deleted: number }>("/api/games/bulk-delete", {
+      method: "POST",
+      body: JSON.stringify({ game_ids }),
+    }),
+  exportPgn: (game_ids: string[]) =>
+    req<{ pgn: string; count: number }>("/api/games/export-pgn", {
+      method: "POST",
+      body: JSON.stringify({ game_ids }),
+    }),
+  exportAnnotatedPgn: (id: string) =>
+    req<{ pgn: string; filename: string }>(`/api/games/${encodeURIComponent(id)}/export-pgn`),
+  deleteBatch: (game_ids: string[]) =>
+    req<{ deleted: number; game_ids: string[] }>("/api/games/delete-batch", {
+      method: "POST",
+      body: JSON.stringify({ game_ids }),
+    }),
   getGame: (id: string) => req<GameRecord>(`/api/games/${encodeURIComponent(id)}`),
   patchGame: (id: string, patch: GamePatch) =>
     req<GameRecord>(`/api/games/${encodeURIComponent(id)}`, {
@@ -88,6 +116,11 @@ export const api = {
     source: "chesscom" | "lichess";
     username: string;
     since_date?: string | null;
+    until_date?: string | null;
+    time_classes?: string[];
+    rated_filter?: "all" | "rated" | "casual";
+    min_moves?: number;
+    color?: "both" | "white" | "black";
     auto_analyze_limit?: number;
     preset?: string;
   }) =>
@@ -209,11 +242,17 @@ export const api = {
     user_uci: string;
     objective: "convert" | "defend";
     difficulty?: "club" | "strong" | "max";
+    moves_played?: number;
   }) =>
     req<EndgameStepResult>("/api/studies/endgame/step", {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  endgameHint: (fen: string) =>
+    req<{ best_uci: string | null; best_san: string | null; source: string }>(
+      "/api/studies/endgame/hint",
+      { method: "POST", body: JSON.stringify({ fen }) }
+    ),
   checkOpeningMove: (body: { fen: string; user_uci: string; expected_uci?: string }) =>
     req<{ verdict: string; win_drop: number; best_uci?: string; best_san?: string }>(
       "/api/studies/opening/check",

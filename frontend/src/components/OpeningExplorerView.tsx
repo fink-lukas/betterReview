@@ -40,14 +40,21 @@ interface HistStep {
   lastMove: [string, string] | null;
 }
 
+interface SubtreeAncestor {
+  move_uci: string;
+  move_san: string;
+}
+
 function SubtreeRows({
   nodes,
   depth,
-  onSelectPosition,
+  ancestors,
+  onSelectPath,
 }: {
   nodes: SubtreeNode[];
   depth: number;
-  onSelectPosition: (posKey: string) => void;
+  ancestors: SubtreeAncestor[];
+  onSelectPath: (path: SubtreeAncestor[], posKey: string) => void;
 }) {
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const toggle = (key: string) => {
@@ -66,6 +73,7 @@ function SubtreeRows({
         const hasKids = n.children.length > 0;
         const isCollapsed = collapsed.has(key);
         const total = Math.max(1, n.wins + n.draws + n.losses);
+        const path: SubtreeAncestor[] = [...ancestors, { move_uci: n.move_uci, move_san: n.move_san }];
         return (
           <div key={key}>
             <div
@@ -81,7 +89,7 @@ function SubtreeRows({
               </button>
               <button
                 className="tree-move-btn"
-                onClick={() => onSelectPosition(n.position_key)}
+                onClick={() => onSelectPath(path, n.position_key)}
                 title="Jump to this position"
               >
                 <span style={{ fontWeight: 700 }}>{n.move_san}</span>
@@ -108,7 +116,8 @@ function SubtreeRows({
               <SubtreeRows
                 nodes={n.children}
                 depth={depth + 1}
-                onSelectPosition={onSelectPosition}
+                ancestors={path}
+                onSelectPath={onSelectPath}
               />
             )}
           </div>
@@ -129,15 +138,18 @@ export function OpeningExplorerView({
     { fen: START_FEN, san: null, uci: null, lastMove: null },
   ]);
   const [histIdx, setHistIdx] = useState(0);
-  const [perspective, setPerspective] = useState<"white" | "black">("white");
+  const [perspective, setPerspective] = useState<"white" | "black" | "both">("white");
   const [orientation, setOrientation] = useState<"white" | "black">("white");
+  const [showFenInput, setShowFenInput] = useState(false);
+  const [fenInput, setFenInput] = useState("");
+  const [fenError, setFenError] = useState<string | null>(null);
   const [player, setPlayer] = useState("");
   const [envFilter, setEnvFilter] = useState("all");
   const [tcFilter, setTcFilter] = useState("all");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
 
-  const [rightTab, setRightTab] = useState<"explorer" | "tree" | "games">("explorer");
+  const [rightTab, setRightTab] = useState<"explorer" | "tree" | "engine" | "games">("explorer");
   const [posData, setPosData] = useState<OpeningPositionResponse | null>(null);
   const [subtreeData, setSubtreeData] = useState<SubtreeResponse | null>(null);
   const [mastersData, setMastersData] = useState<MastersResponse | null>(null);
@@ -154,21 +166,28 @@ export function OpeningExplorerView({
   const currentFen = currentStep.fen;
 
   useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
     const updateSize = () => {
-      const el = stageRef.current;
-      if (!el) return;
-      const availW = el.clientWidth - 48;
-      const availH = el.clientHeight - 116;
-      setBoardSize(Math.max(300, Math.min(620, Math.floor(Math.min(availW, availH)))));
+      const availW = el.clientWidth - 44;
+      const availH = el.clientHeight - 108;
+      setBoardSize(Math.max(300, Math.min(760, Math.floor(Math.min(availW, availH)))));
     };
     updateSize();
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(el);
     window.addEventListener("resize", updateSize);
-    return () => window.removeEventListener("resize", updateSize);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", updateSize);
+    };
   }, []);
 
-  // Auto-flip board when switching As White / As Black
+  // Auto-flip board when switching As White / As Black (leave orientation untouched on Both)
   useEffect(() => {
-    setOrientation(perspective);
+    if (perspective === "white" || perspective === "black") {
+      setOrientation(perspective);
+    }
   }, [perspective]);
 
   const commonFilters = useMemo(
@@ -299,13 +318,54 @@ export function OpeningExplorerView({
     [onToast]
   );
 
+  const jumpToSubtreePath = useCallback(
+    (path: SubtreeAncestor[], fallbackPosKey: string) => {
+      if (!path.length) {
+        jumpToPositionKey(fallbackPosKey);
+        return;
+      }
+      try {
+        const ch = new Chess(currentFen);
+        const appended: HistStep[] = [];
+        for (const node of path) {
+          const from = node.move_uci.slice(0, 2);
+          const to = node.move_uci.slice(2, 4);
+          const promotion = node.move_uci.slice(4) || undefined;
+          const mv = ch.move({ from, to, promotion });
+          if (!mv) throw new Error(`Illegal move ${node.move_uci}`);
+          appended.push({
+            fen: ch.fen(),
+            san: mv.san || node.move_san,
+            uci: `${mv.from}${mv.to}${mv.promotion || ""}`,
+            lastMove: [mv.from, mv.to],
+          });
+        }
+        const nextHistory = [...history.slice(0, histIdx + 1), ...appended];
+        setHistory(nextHistory);
+        setHistIdx(nextHistory.length - 1);
+        setPreviewArrow(null);
+        setRightTab("explorer");
+      } catch {
+        jumpToPositionKey(fallbackPosKey);
+      }
+    },
+    [currentFen, history, histIdx, jumpToPositionKey]
+  );
+
   // Top-3 played move arrows (green for user turn, blue for opponent responses)
   const shapes = useMemo<DrawShape[]>(() => {
     if (previewArrow) {
       return [{ orig: previewArrow[0] as Key, dest: previewArrow[1] as Key, brush: "yellow" }];
     }
     if (!posData) return [];
-    const brush = posData.turn === perspective ? "green" : "blue";
+    const brush =
+      perspective === "both"
+        ? posData.turn === "white"
+          ? "green"
+          : "blue"
+        : posData.turn === perspective
+          ? "green"
+          : "blue";
     return posData.moves
       .slice(0, 3)
       .map((m) => uciToPair(m.move_uci))
@@ -319,6 +379,25 @@ export function OpeningExplorerView({
       onToast("FEN copied.");
     } catch {
       onToast("Clipboard unavailable.", true);
+    }
+  };
+
+  const handleApplyFen = () => {
+    const trimmed = fenInput.trim();
+    if (!trimmed) {
+      setFenError("Enter a valid FEN string.");
+      return;
+    }
+    try {
+      const ch = new Chess(trimmed);
+      setHistory([{ fen: ch.fen(), san: null, uci: null, lastMove: null }]);
+      setHistIdx(0);
+      setPreviewArrow(null);
+      setFenError(null);
+      setShowFenInput(false);
+      onToast("Position loaded from FEN.");
+    } catch (err) {
+      setFenError((err as Error).message || "Invalid FEN.");
     }
   };
 
@@ -359,6 +438,12 @@ export function OpeningExplorerView({
           >
             As Black
           </button>
+          <button
+            className={`btn btn-sm ${perspective === "both" ? "btn-primary" : ""}`}
+            onClick={() => setPerspective("both")}
+          >
+            Both
+          </button>
         </div>
         <select className="select" style={{ padding: "5px 8px" }} value={envFilter} onChange={(e) => setEnvFilter(e.target.value)}>
           <option value="all">Online + OTB</option>
@@ -378,7 +463,7 @@ export function OpeningExplorerView({
       </div>
 
       {/* Main Split Workspace */}
-      <div className="review-layout" style={{ gridTemplateColumns: "1fr 460px" }}>
+      <div className="openings-layout">
         <div className="board-stage" ref={stageRef}>
           <div className="board-column" style={{ width: boardSize }}>
             {/* Breadcrumb bar */}
@@ -432,7 +517,7 @@ export function OpeningExplorerView({
               interactive
               turnColor={legalInfo.turn}
               movableDests={legalInfo.dests}
-              onMove={(from, to) => playMoveFromCurrent(from, to)}
+              onMove={(from, to, promo) => playMoveFromCurrent(from, to, promo)}
             />
 
             <div className="controls-bar">
@@ -452,6 +537,59 @@ export function OpeningExplorerView({
                   <Copy size={13} />
                   Copy FEN
                 </button>
+                <div className="fen-popover">
+                  <button
+                    className={`btn btn-sm btn-ghost ${showFenInput ? "active" : ""}`}
+                    onClick={() => {
+                      setShowFenInput((open) => {
+                        const next = !open;
+                        if (next) {
+                          setFenInput(currentFen);
+                          setFenError(null);
+                        }
+                        return next;
+                      });
+                    }}
+                  >
+                    Set FEN
+                  </button>
+                  {showFenInput && (
+                    <div className="fen-popover-panel">
+                      <input
+                        className="input"
+                        placeholder="Paste FEN..."
+                        value={fenInput}
+                        autoFocus
+                        onChange={(e) => {
+                          setFenInput(e.target.value);
+                          if (fenError) setFenError(null);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") handleApplyFen();
+                          if (e.key === "Escape") {
+                            setShowFenInput(false);
+                            setFenError(null);
+                          }
+                        }}
+                      />
+                      {fenError && <div className="fen-popover-error">{fenError}</div>}
+                      <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+                        <button
+                          className="btn btn-sm btn-ghost"
+                          onClick={() => {
+                            setShowFenInput(false);
+                            setFenError(null);
+                          }}
+                        >
+                          Cancel
+                        </button>
+                        <button className="btn btn-sm btn-primary" onClick={handleApplyFen}>
+                          Load
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
                 <button className="icon-btn" title="Flip board" onClick={() => setOrientation((o) => (o === "white" ? "black" : "white"))}>
                   <FlipVertical2 size={16} />
                 </button>
@@ -469,26 +607,29 @@ export function OpeningExplorerView({
             <button className={`panel-tab ${rightTab === "tree" ? "active" : ""}`} onClick={() => setRightTab("tree")}>
               Tree
             </button>
+            <button className={`panel-tab ${rightTab === "engine" ? "active" : ""}`} onClick={() => { setRightTab("engine"); setEngineEnabled(true); }}>
+              Engine
+            </button>
             <button className={`panel-tab ${rightTab === "games" ? "active" : ""}`} onClick={() => setRightTab("games")}>
               Games{posData ? ` (${posData.summary.games})` : ""}
             </button>
           </div>
 
           {rightTab === "explorer" && (
-            <div className="panel-scroll" style={{ gap: 10 }}>
-              {/* Position Header */}
-              <div style={{ background: "#1f1e1b", border: "1px solid var(--border)", borderRadius: 4, padding: 10 }}>
+            <div className="panel-body">
+              {/* Pinned Position Header + Engine Shortcut (never pushed below fold!) */}
+              <div style={{ padding: "10px 12px", borderBottom: "1px solid var(--border)", background: "#23211e", display: "flex", flexDirection: "column", gap: 6 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8 }}>
                   <div style={{ fontWeight: 700, fontSize: 13.5 }}>
                     {posData?.eco ? `${posData.eco} · ` : ""}
                     {posData?.opening_name || (histIdx === 0 ? "Starting Position" : "Custom / Out of Book")}
                   </div>
-                  <span className="num" style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                  <span className="num" style={{ fontSize: 12, color: "var(--text-muted)", whiteSpace: "nowrap" }}>
                     {sum?.games ?? 0} game{sum?.games === 1 ? "" : "s"}
                   </span>
                 </div>
                 {sum && sum.games > 0 && (
-                  <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 8 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                     <div className="wdl-bar" style={{ flex: 1, width: "auto", height: 8 }}>
                       <div className="wdl-w" style={{ width: `${(sum.white_wins / sumTot) * 100}%` }} />
                       <div className="wdl-d" style={{ width: `${(sum.draws / sumTot) * 100}%` }} />
@@ -506,10 +647,29 @@ export function OpeningExplorerView({
                 )}
               </div>
 
+              {/* Compact Pinned Engine Strip when enabled */}
+              <div style={{ borderBottom: "1px solid var(--border)", maxHeight: engineEnabled ? 175 : 46, overflowY: "auto", flexShrink: 0 }}>
+                <EnginePanel
+                  fen={currentFen}
+                  enabled={engineEnabled}
+                  onToggle={setEngineEnabled}
+                  engineName={engineName}
+                  onPreviewLine={(uciLine) =>
+                    setPreviewArrow(uciLine.length > 0 ? uciToPair(uciLine[0]) : null)
+                  }
+                />
+              </div>
+
+              <div className="panel-scroll" style={{ gap: 10 }}>
+
               {/* Played Moves Table */}
               <div>
                 <div className="section-label">
-                  {posData?.turn === perspective ? "Your Moves" : "Opponent Responses"}
+                  {perspective === "both"
+                    ? "Played Moves"
+                    : posData?.turn === perspective
+                      ? "Your Moves"
+                      : "Opponent Responses"}
                 </div>
                 {posData && posData.moves.length > 0 ? (
                   <div style={{ border: "1px solid var(--border)", borderRadius: 4, overflow: "hidden" }}>
@@ -635,19 +795,20 @@ export function OpeningExplorerView({
                 </div>
               )}
 
-              {/* Embedded Live Stockfish MultiPV */}
-              <div style={{ border: "1px solid var(--border)", borderRadius: 4, overflow: "hidden" }}>
-                <EnginePanel
-                  fen={currentFen}
-                  enabled={engineEnabled}
-                  onToggle={setEngineEnabled}
-                  engineName={engineName}
-                  onPreviewLine={(uciLine) =>
-                    setPreviewArrow(uciLine.length > 0 ? uciToPair(uciLine[0]) : null)
-                  }
-                />
               </div>
             </div>
+          )}
+
+          {rightTab === "engine" && (
+            <EnginePanel
+              fen={currentFen}
+              enabled={engineEnabled}
+              onToggle={setEngineEnabled}
+              engineName={engineName}
+              onPreviewLine={(uciLine) =>
+                setPreviewArrow(uciLine.length > 0 ? uciToPair(uciLine[0]) : null)
+              }
+            />
           )}
 
           {rightTab === "tree" && (
@@ -678,7 +839,8 @@ export function OpeningExplorerView({
                   <SubtreeRows
                     nodes={subtreeData.children}
                     depth={0}
-                    onSelectPosition={jumpToPositionKey}
+                    ancestors={[]}
+                    onSelectPath={jumpToSubtreePath}
                   />
                 ) : (
                   <div style={{ color: "var(--text-dim)", fontSize: 12, padding: 14, textAlign: "center" }}>

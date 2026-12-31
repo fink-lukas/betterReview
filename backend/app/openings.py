@@ -100,7 +100,10 @@ class OpeningBook:
         limit = min(len(moves), max_plies)
 
         for ply_idx in range(1, limit + 1):
-            board.push(moves[ply_idx - 1])
+            mv = moves[ply_idx - 1]
+            if not board.is_legal(mv):
+                break
+            board.push(mv)
             hit = self._positions.get(board.epd())
             if hit is not None:
                 best_eco, best_name = hit

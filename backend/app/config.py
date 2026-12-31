@@ -14,10 +14,34 @@ DEFAULT_ENGINE_PATH = PROJECT_ROOT / "engines" / "stockfish" / "stockfish"
 FRONTEND_DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
 
 ANALYSIS_PRESETS: dict[str, dict[str, int]] = {
+    "quick": {"depth": 12, "movetime_ms": 80, "multipv": 2},
     "fast": {"depth": 16, "movetime_ms": 180, "multipv": 2},
     "balanced": {"depth": 20, "movetime_ms": 450, "multipv": 2},
     "deep": {"depth": 24, "movetime_ms": 1200, "multipv": 3},
 }
+
+
+def resolve_analysis_preset(
+    requested_preset: str | None,
+    *,
+    time_class: str | None = None,
+    environment: str | None = None,
+) -> str:
+    """Resolve 'auto' to a concrete preset based on game time control and environment."""
+    key = (requested_preset or "balanced").lower()
+    if key != "auto":
+        return key if key in ANALYSIS_PRESETS else "balanced"
+    tc = (time_class or "").lower()
+    env = (environment or "").lower()
+    if env == "otb" or tc in ("classical", "daily", "correspondence"):
+        return "deep"
+    if tc == "rapid":
+        return "balanced"
+    if tc == "blitz":
+        return "fast"
+    if tc in ("bullet", "ultrabullet"):
+        return "quick"
+    return "balanced"
 
 
 def _detect_total_ram_gb() -> float:
@@ -68,6 +92,9 @@ def default_settings() -> dict[str, Any]:
         "custom_depth": 20,
         "engine_path": str(DEFAULT_ENGINE_PATH),
         "board_theme": "green",
+        "piece_set": "cburnett",
+        "board_light_color": "#eeeed2",
+        "board_dark_color": "#769656",
         "sound_enabled": True,
         "my_usernames": [],
         "lichess_token": "",

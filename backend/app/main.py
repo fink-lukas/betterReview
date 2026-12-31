@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import io
 import json
+import re
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import chess
+import chess.engine
+import chess.pgn
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -44,6 +50,49 @@ from .studies import (
     get_studies,
     record_study_review,
 )
+from .tablebase import probe_tablebase
+
+TOKEN_MASK = "••••••••"
+
+_CLASSIFICATION_NAGS: dict[str, int] = {
+    "brilliant": 3,
+    "great": 1,
+    "inaccuracy": 6,
+    "mistake": 2,
+    "blunder": 4,
+}
+
+
+def _mask_settings(s: dict[str, Any]) -> dict[str, Any]:
+    return {**s, "lichess_token": TOKEN_MASK if s.get("lichess_token") else ""}
+
+
+def _format_clk(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}"
+
+
+def _format_eval_tag(eval_cp: int | None, mate_in: int | None) -> str | None:
+    if mate_in is not None:
+        return f"[%eval #{int(mate_in)}]"
+    if eval_cp is not None:
+        return f"[%eval {float(eval_cp) / 100.0:+.2f}]"
+    return None
+
+
+def _safe_pgn_filename(
+    white: str | None, black: str | None, date: str | None, game_id: str
+) -> str:
+    parts = [white or "White", "vs", black or "Black"]
+    if date and "?" not in date:
+        parts.append(date.replace(".", "-"))
+    raw = "_".join(parts)
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("_")
+    if not cleaned:
+        cleaned = f"game_{game_id[:8]}"
+    return f"{cleaned}.pgn"
 
 opening_book = OpeningBook(auto_load=False)
 engine_manager = EngineManager()
@@ -104,6 +153,9 @@ class SettingsPatch(BaseModel):
     custom_depth: int | None = Field(None, ge=8, le=32)
     engine_path: str | None = None
     board_theme: str | None = None
+    piece_set: str | None = None
+    board_light_color: str | None = Field(None, pattern=r"^#[0-9a-fA-F]{6}$")
+    board_dark_color: str | None = Field(None, pattern=r"^#[0-9a-fA-F]{6}$")
     sound_enabled: bool | None = None
     my_usernames: list[str] | None = None
     lichess_token: str | None = None
@@ -137,8 +189,29 @@ class BulkImportRequest(BaseModel):
     source: str
     username: str
     since_date: str | None = None
+    until_date: str | None = None
+    time_classes: list[str] | None = None
+    rated_filter: str = Field("all", pattern="^(all|rated|casual)$")
+    min_moves: int = Field(0, ge=0, le=200)
+    color: str = Field("both", pattern="^(both|white|black)$")
     auto_analyze_limit: int = Field(0, ge=0, le=200)
     preset: str | None = None
+
+
+class BulkUpdateGamesRequest(BaseModel):
+    game_ids: list[str]
+    environment: str | None = None
+    is_starred: bool | None = None
+    add_tag: str | None = None
+    remove_tag: str | None = None
+
+
+class BulkDeleteGamesRequest(BaseModel):
+    game_ids: list[str]
+
+
+class ExportPgnRequest(BaseModel):
+    game_ids: list[str]
 
 
 class ImportBatchGame(BaseModel):
@@ -151,6 +224,12 @@ class ImportBatchGame(BaseModel):
     black_elo: int | None = None
     result: str | None = "*"
     date: str | None = ""
+    played_at: str | None = None
+    event: str | None = None
+    site: str | None = None
+    round: str | None = None
+    termination: str | None = None
+    environment: str | None = None
     time_control: str | None = ""
     time_class: str | None = "unknown"
     eco: str | None = None
@@ -219,6 +298,11 @@ class EndgameStepRequest(BaseModel):
     user_uci: str
     objective: str = Field("convert", pattern="^(convert|defend)$")
     difficulty: str = Field("strong", pattern="^(club|strong|max)$")
+    moves_played: int = Field(0, ge=0, le=200)
+
+
+class EndgameHintRequest(BaseModel):
+    fen: str
 
 
 class OpeningCheckRequest(BaseModel):
@@ -426,14 +510,20 @@ async def health() -> dict[str, Any]:
 
 @app.get("/api/settings")
 async def api_get_settings() -> dict[str, Any]:
-    return get_settings()
+    return _mask_settings(get_settings())
 
 
 @app.put("/api/settings")
 async def api_update_settings(patch: SettingsPatch) -> dict[str, Any]:
     data = {k: v for k, v in patch.model_dump().items() if v is not None}
-    updated = update_settings(data)
+    if data.get("lichess_token") == TOKEN_MASK:
+        del data["lichess_token"]
     if any(k in data for k in ("threads", "hash_mb", "engine_path")):
+        old_path, old_threads, old_hash = (
+            str(engine_manager.engine_path),
+            engine_manager.threads,
+            engine_manager.hash_mb,
+        )
         try:
             await engine_manager.configure(
                 engine_path=data.get("engine_path"),
@@ -441,8 +531,14 @@ async def api_update_settings(patch: SettingsPatch) -> dict[str, Any]:
                 hash_mb=data.get("hash_mb"),
             )
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Engine configuration failed: {exc}") from exc
-    return updated
+            engine_manager.engine_path = Path(old_path)
+            engine_manager.threads = int(old_threads)
+            engine_manager.hash_mb = int(old_hash)
+            raise HTTPException(
+                status_code=400, detail=f"Engine configuration failed: {exc}"
+            ) from exc
+    updated = update_settings(data)
+    return _mask_settings(updated)
 
 
 # ── Games endpoints ──────────────────────────────────────────────────────────
@@ -579,6 +675,234 @@ async def patch_game(game_id: str, req: GamePatchRequest) -> dict[str, Any]:
     return _serialize_game_row(row, include_pgn=False, include_summary=False)
 
 
+@app.post("/api/games/bulk-update")
+async def bulk_update_games(req: BulkUpdateGamesRequest) -> dict[str, Any]:
+    if not req.game_ids:
+        return {"updated": 0}
+    if req.environment is not None and req.environment not in ("online", "otb"):
+        raise HTTPException(status_code=400, detail="environment must be 'online' or 'otb'")
+
+    def _run() -> int:
+        updated = 0
+        with get_conn() as conn:
+            for gid in req.game_ids:
+                row = conn.execute(
+                    "SELECT tags_json FROM games WHERE id = ?", (gid,)
+                ).fetchone()
+                if row is None:
+                    continue
+                updates: dict[str, Any] = {}
+                if req.environment is not None:
+                    updates["environment"] = req.environment
+                if req.is_starred is not None:
+                    updates["is_starred"] = 1 if req.is_starred else 0
+                if req.add_tag or req.remove_tag:
+                    try:
+                        tags = json.loads(row["tags_json"] or "[]")
+                    except (TypeError, json.JSONDecodeError):
+                        tags = []
+                    if req.add_tag and req.add_tag.strip():
+                        t = req.add_tag.strip()
+                        if t not in tags:
+                            tags.append(t)
+                    if req.remove_tag and req.remove_tag.strip():
+                        rm = req.remove_tag.strip()
+                        tags = [t for t in tags if t != rm]
+                    updates["tags_json"] = json.dumps(tags)
+                if updates:
+                    set_clause = ", ".join(f"{k} = ?" for k in updates)
+                    conn.execute(
+                        f"UPDATE games SET {set_clause} WHERE id = ?",
+                        [*updates.values(), gid],
+                    )
+                    updated += 1
+        return updated
+
+    count = await asyncio.to_thread(_run)
+    return {"updated": count}
+
+
+@app.post("/api/games/bulk-delete")
+async def bulk_delete_games(req: BulkDeleteGamesRequest) -> dict[str, Any]:
+    if not req.game_ids:
+        return {"deleted": 0}
+    for gid in req.game_ids:
+        coordinator.remove_game(gid)
+
+    def _run() -> int:
+        deleted = 0
+        with get_conn() as conn:
+            for i in range(0, len(req.game_ids), 400):
+                chunk = req.game_ids[i : i + 400]
+                ph = ",".join("?" for _ in chunk)
+                cur = conn.execute(f"DELETE FROM games WHERE id IN ({ph})", chunk)
+                deleted += cur.rowcount
+        return deleted
+
+    count = await asyncio.to_thread(_run)
+    return {"deleted": count}
+
+
+@app.post("/api/games/delete-batch")
+async def delete_batch_games(req: BulkDeleteGamesRequest) -> dict[str, Any]:
+    if not req.game_ids:
+        return {"deleted": 0, "game_ids": []}
+    unique_ids = list(dict.fromkeys(req.game_ids))
+    for gid in unique_ids:
+        coordinator.remove_game(gid)
+
+    def _run() -> list[str]:
+        deleted_ids: list[str] = []
+        with get_conn() as conn:
+            for gid in unique_ids:
+                cur = conn.execute("DELETE FROM games WHERE id = ?", (gid,))
+                if cur.rowcount > 0:
+                    deleted_ids.append(gid)
+        return deleted_ids
+
+    deleted_ids = await asyncio.to_thread(_run)
+    return {"deleted": len(deleted_ids), "game_ids": deleted_ids}
+
+
+@app.get("/api/games/{game_id}/export-pgn")
+async def export_single_game_pgn(game_id: str) -> dict[str, Any]:
+    def _build() -> dict[str, Any]:
+        with get_conn() as conn:
+            row = conn.execute("SELECT * FROM games WHERE id = ?", (game_id,)).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail="Game not found")
+            ply_rows = conn.execute(
+                "SELECT * FROM plies WHERE game_id = ? ORDER BY ply ASC", (game_id,)
+            ).fetchall()
+
+        src_game = chess.pgn.read_game(io.StringIO(row["pgn"] or "")) if row["pgn"] else None
+        out_game = chess.pgn.Game()
+        if src_game is not None:
+            for k, v in src_game.headers.items():
+                out_game.headers[k] = v
+            start_board = src_game.board()
+            if start_board.fen() != chess.STARTING_FEN:
+                out_game.setup(start_board)
+        else:
+            start_board = chess.Board()
+            out_game.headers["Event"] = row["event"] or "?"
+            out_game.headers["Site"] = row["site"] or "?"
+            out_game.headers["Date"] = row["date"] or "????.??.??"
+            out_game.headers["Round"] = row["round"] or "?"
+            out_game.headers["White"] = row["white"] or "White"
+            out_game.headers["Black"] = row["black"] or "Black"
+            out_game.headers["Result"] = row["result"] or "*"
+
+        summary_parts: list[str] = []
+        if row["white_accuracy"] is not None:
+            w_txt = f"White accuracy: {float(row['white_accuracy']):.1f}%"
+            if row["white_est_fide"] is not None:
+                w_txt += f" (est. FIDE {int(row['white_est_fide'])})"
+            summary_parts.append(w_txt)
+        if row["black_accuracy"] is not None:
+            b_txt = f"Black accuracy: {float(row['black_accuracy']):.1f}%"
+            if row["black_est_fide"] is not None:
+                b_txt += f" (est. FIDE {int(row['black_est_fide'])})"
+            summary_parts.append(b_txt)
+        if summary_parts:
+            out_game.comment = " | ".join(summary_parts)
+
+        move_plies = [p for p in ply_rows if int(p["ply"]) > 0 and p["uci"]]
+        ply_by_num = {int(p["ply"]): p for p in ply_rows}
+        board = start_board.copy(stack=False)
+        node: chess.pgn.GameNode = out_game
+
+        if move_plies:
+            for p in move_plies:
+                ply_num = int(p["ply"])
+                try:
+                    move = chess.Move.from_uci(p["uci"])
+                except ValueError:
+                    break
+                if move not in board.legal_moves:
+                    break
+
+                prev_ply = ply_by_num.get(ply_num - 1)
+                classification = (p["classification"] or "").lower()
+                next_node = node.add_main_variation(move)
+
+                nag = _CLASSIFICATION_NAGS.get(classification)
+                if nag is not None:
+                    next_node.nags.add(nag)
+
+                comment_parts: list[str] = []
+                eval_tag = _format_eval_tag(p["eval_cp"], p["mate_in"])
+                if eval_tag:
+                    comment_parts.append(eval_tag)
+                if p["clock_seconds"] is not None:
+                    comment_parts.append(f"[%clk {_format_clk(float(p['clock_seconds']))}]")
+                if p["comment"]:
+                    comment_parts.append(str(p["comment"]).strip())
+                if comment_parts:
+                    next_node.comment = " ".join(comment_parts)
+
+                if classification in ("inaccuracy", "miss", "mistake", "blunder"):
+                    var_ucis: list[str] = []
+                    if prev_ply is not None and prev_ply["pv_json"]:
+                        try:
+                            pv_lines = json.loads(prev_ply["pv_json"])
+                            if isinstance(pv_lines, list) and pv_lines:
+                                first_line = pv_lines[0]
+                                if isinstance(first_line, dict) and first_line.get("uci_line"):
+                                    var_ucis = [str(u) for u in first_line["uci_line"][:4]]
+                        except (TypeError, json.JSONDecodeError):
+                            var_ucis = []
+                    if not var_ucis and p["best_move_uci"]:
+                        var_ucis = [str(p["best_move_uci"])]
+                    if var_ucis and var_ucis[0] != move.uci():
+                        sim_board = board.copy(stack=False)
+                        var_node: chess.pgn.GameNode = node
+                        for u in var_ucis[:4]:
+                            try:
+                                vm = chess.Move.from_uci(u)
+                            except ValueError:
+                                break
+                            if vm not in sim_board.legal_moves:
+                                break
+                            var_node = var_node.add_variation(vm)
+                            sim_board.push(vm)
+
+                board.push(move)
+                node = next_node
+        elif src_game is not None:
+            for move in src_game.mainline_moves():
+                node = node.add_main_variation(move)
+
+        exporter = chess.pgn.StringExporter(headers=True, variations=True, comments=True)
+        exported = out_game.accept(exporter)
+        filename = _safe_pgn_filename(row["white"], row["black"], row["date"], game_id)
+        return {"pgn": exported, "filename": filename}
+
+    return await asyncio.to_thread(_build)
+
+
+@app.post("/api/games/export-pgn")
+async def export_pgn(req: ExportPgnRequest) -> dict[str, Any]:
+    if not req.game_ids:
+        return {"pgn": "", "count": 0}
+
+    def _run() -> tuple[str, int]:
+        pgns: list[str] = []
+        with get_conn() as conn:
+            for i in range(0, len(req.game_ids), 400):
+                chunk = req.game_ids[i : i + 400]
+                ph = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT pgn FROM games WHERE id IN ({ph}) ORDER BY COALESCE(played_at, date, created_at) DESC",
+                    chunk,
+                ).fetchall()
+                pgns.extend(r["pgn"] for r in rows if r["pgn"])
+        return ("\n\n".join(pgns), len(pgns))
+
+    pgn_text, count = await asyncio.to_thread(_run)
+    return {"pgn": pgn_text, "count": count}
+
+
 @app.delete("/api/games/{game_id}")
 async def delete_game(game_id: str) -> dict[str, Any]:
     coordinator.remove_game(game_id)
@@ -622,9 +946,14 @@ async def import_sample(req: ImportSampleRequest) -> dict[str, Any]:
         item["external_id"] = sample["external_id"]
         gid, created = _insert_game(item, source="sample")
         ids.append(gid)
+        should_enqueue = created
         if created:
             created_count += 1
-        if req.auto_analyze:
+        elif req.auto_analyze:
+            with get_conn() as conn:
+                row = conn.execute("SELECT status FROM games WHERE id = ?", (gid,)).fetchone()
+            should_enqueue = row is not None and row["status"] != "completed"
+        if req.auto_analyze and should_enqueue:
             await coordinator.enqueue(gid, preset=req.preset)
     return {"game_ids": ids, "created": created_count}
 
@@ -659,7 +988,8 @@ async def preview_chesscom(username: str, limit: int = Query(30, ge=1, le=100)) 
 @app.get("/api/import/lichess/{username}")
 async def preview_lichess(username: str, limit: int = Query(30, ge=1, le=100)) -> list[dict[str, Any]]:
     try:
-        games = await fetch_lichess_games(username, limit=limit)
+        token = str(get_settings().get("lichess_token") or "")
+        games = await fetch_lichess_games(username, limit=limit, token=token)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
@@ -692,6 +1022,11 @@ async def import_bulk(req: BulkImportRequest) -> dict[str, Any]:
         source=req.source,
         username=req.username.strip(),
         since_date=req.since_date,
+        until_date=req.until_date,
+        time_classes=req.time_classes,
+        rated_filter=req.rated_filter,
+        min_moves=req.min_moves,
+        color=req.color,
         auto_analyze_limit=req.auto_analyze_limit,
         preset=req.preset,
     )
@@ -927,18 +1262,77 @@ async def api_study_review(req: StudyReviewRequest) -> dict[str, Any]:
 async def api_endgame_step(req: EndgameStepRequest) -> dict[str, Any]:
     try:
         settings = get_settings()
-        return await evaluate_endgame_step(
-            fen=req.fen,
-            user_uci=req.user_uci,
-            objective=req.objective,
-            difficulty=req.difficulty,
-            engine_manager=engine_manager,
-            settings=settings,
-        )
+        kwargs: dict[str, Any] = {
+            "fen": req.fen,
+            "user_uci": req.user_uci,
+            "objective": req.objective,
+            "difficulty": req.difficulty,
+            "engine_manager": engine_manager,
+            "settings": settings,
+        }
+        if "moves_played" in inspect.signature(evaluate_endgame_step).parameters:
+            kwargs["moves_played"] = req.moves_played
+        return await evaluate_endgame_step(**kwargs)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Endgame engine error: {exc}") from exc
+
+
+@app.post("/api/studies/endgame/hint")
+async def api_endgame_hint(req: EndgameHintRequest) -> dict[str, Any]:
+    try:
+        board = chess.Board(req.fen)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid FEN: {exc}") from exc
+    if not board.is_valid():
+        raise HTTPException(status_code=400, detail="Invalid chess position")
+    if board.is_game_over(claim_draw=True):
+        return {"best_uci": None, "best_san": None, "source": "stockfish"}
+
+    settings = get_settings()
+    syzygy_path = str(settings.get("syzygy_path") or "")
+    use_tb = bool(settings.get("use_lichess_tablebase"))
+    tb = await probe_tablebase(req.fen, syzygy_path, use_tb)
+    best_uci = tb.get("best_move_uci")
+    best_san = tb.get("best_move_san")
+    tb_hit = False
+    if best_uci:
+        try:
+            mv = chess.Move.from_uci(best_uci)
+            if mv in board.legal_moves:
+                if not best_san:
+                    best_san = board.san(mv)
+                tb_hit = True
+            else:
+                best_uci = None
+                best_san = None
+        except ValueError:
+            best_uci = None
+            best_san = None
+
+    if not tb_hit:
+        try:
+            engine = await engine_manager.ensure_explorer()
+            async with engine_manager._explorer_lock:
+                info = await engine.analyse(board, chess.engine.Limit(depth=15, time=0.6))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Endgame hint engine error: {exc}") from exc
+        pv = info.get("pv") or []
+        if pv:
+            mv = pv[0]
+            if mv in board.legal_moves:
+                best_uci = mv.uci()
+                best_san = board.san(mv)
+        else:
+            best_uci = None
+            best_san = None
+
+    return {
+        "best_uci": best_uci,
+        "best_san": best_san,
+        "source": "tablebase" if tb_hit else "stockfish",
+    }
 
 
 @app.post("/api/studies/opening/check")
@@ -997,7 +1391,14 @@ async def ws_explore(ws: WebSocket) -> None:
 
     try:
         while True:
-            msg = await ws.receive_json()
+            try:
+                msg = await ws.receive_json()
+            except ValueError as exc:
+                await ws.send_json({"error": f"Invalid JSON message: {exc}", "fen": None})
+                continue
+            if not isinstance(msg, dict):
+                await ws.send_json({"error": "Invalid message payload: expected JSON object", "fen": None})
+                continue
             action = msg.get("action", "analyze")
             if current_task and not current_task.done():
                 current_task.cancel()
@@ -1009,9 +1410,17 @@ async def ws_explore(ws: WebSocket) -> None:
             if action == "stop":
                 continue
             fen = msg.get("fen")
-            multipv = int(msg.get("multipv") or 3)
-            if fen:
-                current_task = asyncio.create_task(_run_stream(fen, multipv))
+            try:
+                raw_multipv = msg.get("multipv")
+                multipv = int(raw_multipv) if raw_multipv is not None and raw_multipv != "" else 3
+            except (ValueError, TypeError):
+                await ws.send_json({"error": "Invalid multipv value; expected integer", "fen": fen})
+                continue
+            multipv = max(1, min(5, multipv))
+            if not isinstance(fen, str) or not fen.strip():
+                await ws.send_json({"error": "Missing or invalid FEN", "fen": fen})
+                continue
+            current_task = asyncio.create_task(_run_stream(fen, multipv))
     except (WebSocketDisconnect, asyncio.CancelledError):
         pass
     finally:
@@ -1033,10 +1442,18 @@ if (FRONTEND_DIST_DIR / "assets").exists():
 async def serve_spa(full_path: str):
     if full_path.startswith(("api/", "ws/")):
         raise HTTPException(status_code=404, detail="Not found")
-    index_file = FRONTEND_DIST_DIR / "index.html"
+    if ".." in Path(full_path).parts:
+        raise HTTPException(status_code=404, detail="Not found")
+    try:
+        dist_root = FRONTEND_DIST_DIR.resolve()
+        candidate = (dist_root / full_path).resolve()
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail="Not found") from exc
+    if not candidate.is_relative_to(dist_root):
+        raise HTTPException(status_code=404, detail="Not found")
+    index_file = dist_root / "index.html"
     if not index_file.exists():
         return {"message": "Frontend not built yet. Run npm run build in frontend/."}
-    candidate = FRONTEND_DIST_DIR / full_path
     if full_path and candidate.is_file():
         return FileResponse(str(candidate))
     return FileResponse(str(index_file))

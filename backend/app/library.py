@@ -159,6 +159,12 @@ def _build_where_and_order(
         elif outcome == "draw":
             clauses.append(f"(({is_w_sql} OR {is_b_sql}) AND result = '1/2-1/2')")
             params.extend(is_w_params + is_b_params)
+    elif outcome == "win":
+        clauses.append("result = '1-0'")
+    elif outcome == "loss":
+        clauses.append("result = '0-1'")
+    elif outcome == "draw":
+        clauses.append("result = '1/2-1/2'")
 
     # Accuracy range expression
     if min_acc is not None or max_acc is not None:
@@ -345,15 +351,80 @@ def query_games_paginated(
         sort_dir=sort_dir,
     )
 
-    with get_conn() as conn:
-        total = int(
-            conn.execute(f"SELECT COUNT(*) FROM games WHERE {where_sql}", where_params).fetchone()[0]
+    players = _resolve_target_players(player)
+    is_w_sql, is_w_params = _side_match_sql(players, "white")
+    is_b_sql, is_b_params = _side_match_sql(players, "black")
+
+    if players:
+        stats_sql = f"""
+            SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS analyzed,
+                SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
+                SUM(CASE WHEN ({is_w_sql} AND result = '1-0') OR ({is_b_sql} AND result = '0-1') THEN 1 ELSE 0 END) AS wins,
+                SUM(CASE WHEN ({is_w_sql} OR {is_b_sql}) AND result = '1/2-1/2' THEN 1 ELSE 0 END) AS draws,
+                SUM(CASE WHEN ({is_w_sql} AND result = '0-1') OR ({is_b_sql} AND result = '1-0') THEN 1 ELSE 0 END) AS losses,
+                AVG(CASE WHEN status = 'completed' THEN (CASE WHEN {is_w_sql} THEN white_accuracy WHEN {is_b_sql} THEN black_accuracy ELSE NULL END) ELSE NULL END) AS avg_accuracy,
+                AVG(CASE WHEN status = 'completed' THEN (CASE WHEN {is_w_sql} THEN white_est_fide WHEN {is_b_sql} THEN black_est_fide ELSE NULL END) ELSE NULL END) AS avg_fide,
+                SUM(CASE WHEN {is_w_sql} THEN COALESCE(white_brilliants, 0) WHEN {is_b_sql} THEN COALESCE(black_brilliants, 0) ELSE 0 END) AS total_brilliants,
+                SUM(CASE WHEN {is_w_sql} THEN COALESCE(white_blunders, 0) WHEN {is_b_sql} THEN COALESCE(black_blunders, 0) ELSE 0 END) AS total_blunders
+            FROM games WHERE {where_sql}
+        """
+        stats_params = (
+            is_w_params + is_b_params  # wins
+            + is_w_params + is_b_params  # draws
+            + is_w_params + is_b_params  # losses
+            + is_w_params + is_b_params  # avg_accuracy
+            + is_w_params + is_b_params  # avg_fide
+            + is_w_params + is_b_params  # total_brilliants
+            + is_w_params + is_b_params  # total_blunders
+            + where_params
         )
+    else:
+        stats_sql = f"""
+            SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS analyzed,
+                SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
+                SUM(CASE WHEN result = '1-0' THEN 1 ELSE 0 END) AS wins,
+                SUM(CASE WHEN result = '1/2-1/2' THEN 1 ELSE 0 END) AS draws,
+                SUM(CASE WHEN result = '0-1' THEN 1 ELSE 0 END) AS losses,
+                AVG(CASE WHEN status = 'completed' THEN (COALESCE(white_accuracy, black_accuracy) + COALESCE(black_accuracy, white_accuracy)) / 2.0 ELSE NULL END) AS avg_accuracy,
+                AVG(CASE WHEN status = 'completed' THEN (COALESCE(white_est_fide, black_est_fide) + COALESCE(black_est_fide, white_est_fide)) / 2.0 ELSE NULL END) AS avg_fide,
+                SUM(COALESCE(white_brilliants, 0) + COALESCE(black_brilliants, 0)) AS total_brilliants,
+                SUM(COALESCE(white_blunders, 0) + COALESCE(black_blunders, 0)) AS total_blunders
+            FROM games WHERE {where_sql}
+        """
+        stats_params = list(where_params)
+
+    with get_conn() as conn:
+        st = conn.execute(stats_sql, stats_params).fetchone()
+        total = int(st["total"] or 0)
         rows = conn.execute(
             f"SELECT {SUMMARY_COLUMNS} FROM games WHERE {where_sql} "
             f"ORDER BY {order_sql} LIMIT ? OFFSET ?",
             [*where_params, *order_params, clamped_limit, clamped_offset],
         ).fetchall()
+
+    wins = int(st["wins"] or 0)
+    draws = int(st["draws"] or 0)
+    losses = int(st["losses"] or 0)
+    decided = wins + draws + losses
+    win_rate = round(100.0 * wins / decided, 1) if decided > 0 else 0.0
+    stats_out = {
+        "total": total,
+        "analyzed": int(st["analyzed"] or 0),
+        "pending": int(st["pending"] or 0),
+        "wins": wins,
+        "draws": draws,
+        "losses": losses,
+        "win_rate": win_rate,
+        "avg_accuracy": round(float(st["avg_accuracy"]), 1) if st["avg_accuracy"] is not None else None,
+        "avg_fide": int(round(float(st["avg_fide"]))) if st["avg_fide"] is not None else None,
+        "total_brilliants": int(st["total_brilliants"] or 0),
+        "total_blunders": int(st["total_blunders"] or 0),
+        "player_scoped": bool(players),
+    }
 
     pm = progress_map or {}
     items = [_serialize_summary_row(r, pm.get(r["id"])) for r in rows]
@@ -362,6 +433,7 @@ def query_games_paginated(
         "total": total,
         "limit": clamped_limit,
         "offset": clamped_offset,
+        "stats": stats_out,
     }
 
 

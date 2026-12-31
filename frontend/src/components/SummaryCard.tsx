@@ -198,6 +198,8 @@ export function SummaryCard({
             value={rePreset}
             onChange={(e) => setRePreset(e.target.value)}
           >
+            <option value="auto">Auto (by time control)</option>
+            <option value="quick">Quick (d12)</option>
             <option value="fast">Fast (d16)</option>
             <option value="balanced">Balanced (d20)</option>
             <option value="deep">Deep (d24)</option>

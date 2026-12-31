@@ -226,7 +226,7 @@ async def fetch_chesscom_games(username: str, limit: int = 30) -> list[dict[str,
         archives: list[str] = arch_resp.json().get("archives", [])
 
         # Fetch newest archives first until we have `limit` games
-        for url in reversed(archives[-3:]):
+        for url in reversed(archives[-12:]):
             resp = await client.get(url)
             if resp.status_code != 200:
                 continue
@@ -263,7 +263,9 @@ async def fetch_chesscom_games(username: str, limit: int = 30) -> list[dict[str,
     return collected
 
 
-async def fetch_lichess_games(username: str, limit: int = 30) -> list[dict[str, Any]]:
+async def fetch_lichess_games(
+    username: str, limit: int = 30, token: str = ""
+) -> list[dict[str, Any]]:
     """Fetch recent games from Lichess public API (NDJSON)."""
     clean_user = username.strip()
     if not clean_user:
@@ -275,9 +277,11 @@ async def fetch_lichess_games(username: str, limit: int = 30) -> list[dict[str, 
         "clocks": "true",
         "opening": "true",
         "pgnInJson": "true",
-        "perfType": "ultraBullet,bullet,blitz,rapid,classical",
+        "perfType": "ultraBullet,bullet,blitz,rapid,classical,correspondence",
     }
     headers = {"User-Agent": USER_AGENT, "Accept": "application/x-ndjson"}
+    if token and token.strip():
+        headers["Authorization"] = f"Bearer {token.strip()}"
     collected: list[dict[str, Any]] = []
     async with httpx.AsyncClient(headers=headers, timeout=25.0) as client:
         resp = await client.get(url, params=params)
@@ -373,23 +377,85 @@ async def _get_with_retry(
     raise RuntimeError(f"Failed to fetch {url}")
 
 
+def _parse_until_date(until_date: str | None) -> datetime | None:
+    if not until_date or not until_date.strip():
+        return None
+    s = until_date.strip().replace(".", "-")
+    try:
+        dt = datetime.strptime(s[:10], "%Y-%m-%d").replace(
+            hour=23, minute=59, second=59, tzinfo=timezone.utc
+        )
+        return dt
+    except ValueError as exc:
+        raise ValueError(f"Invalid until_date '{until_date}' (expected YYYY-MM-DD).") from exc
+
+
+def _normalize_time_classes(time_classes: list[str] | None) -> set[str] | None:
+    if not time_classes:
+        return None
+    cleaned = {tc.strip().lower() for tc in time_classes if tc and tc.strip()}
+    return cleaned or None
+
+
+def _lichess_perf_types(time_classes: set[str] | None) -> str:
+    default_perfs = "ultraBullet,bullet,blitz,rapid,classical,correspondence"
+    if not time_classes:
+        return default_perfs
+    mapping = {
+        "bullet": ["ultraBullet", "bullet"],
+        "blitz": ["blitz"],
+        "rapid": ["rapid"],
+        "classical": ["classical"],
+        "correspondence": ["correspondence"],
+    }
+    chosen: list[str] = []
+    for tc in ("bullet", "blitz", "rapid", "classical", "correspondence"):
+        if tc in time_classes:
+            chosen.extend(mapping[tc])
+    return ",".join(chosen) if chosen else default_perfs
+
+
+def _matches_user_color(white: str, black: str, username: str, color: str) -> bool:
+    if color not in ("white", "black"):
+        return True
+    u = username.strip().lower()
+    if color == "white":
+        return (white or "").strip().lower() == u
+    return (black or "").strip().lower() == u
+
+
 async def iter_chesscom_games_since(
     username: str,
     since_date: str | None = None,
     *,
+    until_date: str | None = None,
+    time_classes: list[str] | None = None,
+    rated_filter: str = "all",
+    min_moves: int = 0,
+    color: str = "both",
+    stats_out: dict[str, int] | None = None,
     pace_seconds: float = 0.15,
     max_retries: int = 4,
     base_delay: float = 0.25,
     client: httpx.AsyncClient | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
-    """Yield Chess.com games newest-first down to hard `since_date` (YYYY-MM-DD) cutoff."""
+    """Yield Chess.com games newest-first with date range and exclusion filters."""
     clean_user = username.strip().lower()
     if not clean_user:
         return
 
     cutoff_dt = _parse_since_date(since_date)
+    until_dt = _parse_until_date(until_date)
     cutoff_epoch = int(cutoff_dt.timestamp()) if cutoff_dt else 0
+    until_epoch = int(until_dt.timestamp()) if until_dt else None
     cutoff_ym = (cutoff_dt.year, cutoff_dt.month) if cutoff_dt else None
+    until_ym = (until_dt.year, until_dt.month) if until_dt else None
+    allowed_tcs = _normalize_time_classes(time_classes)
+    min_plies = max(0, int(min_moves)) * 2
+
+    def _bump_filtered() -> None:
+        if stats_out is not None:
+            stats_out["filtered_out"] = stats_out.get("filtered_out", 0) + 1
 
     owns_client = client is None
     if owns_client:
@@ -412,12 +478,13 @@ async def iter_chesscom_games_since(
         ym_re = re.compile(r"/(\d{4})/(\d{2})$")
         selected: list[str] = []
         for url in archives:
-            if cutoff_ym is not None:
-                m = ym_re.search(url.rstrip("/"))
-                if m:
-                    ym = (int(m.group(1)), int(m.group(2)))
-                    if ym < cutoff_ym:
-                        continue
+            m = ym_re.search(url.rstrip("/"))
+            if m:
+                ym = (int(m.group(1)), int(m.group(2)))
+                if cutoff_ym is not None and ym < cutoff_ym:
+                    continue
+                if until_ym is not None and ym > until_ym:
+                    continue
             selected.append(url)
 
         for idx, url in enumerate(reversed(selected)):
@@ -437,14 +504,39 @@ async def iter_chesscom_games_since(
                 end_ts = g.get("end_time")
                 if end_ts is not None and int(end_ts) < cutoff_epoch:
                     continue
+                if until_epoch is not None and end_ts is not None and int(end_ts) > until_epoch:
+                    continue
+
+                tc_raw = str(g.get("time_control") or "")
+                tc_class = (g.get("time_class") or parse_time_control(tc_raw)[0]).lower()
+                if tc_class == "daily":
+                    tc_class = "correspondence"
+                if allowed_tcs is not None and tc_class not in allowed_tcs:
+                    _bump_filtered()
+                    continue
+
+                if rated_filter == "rated" and not g.get("rated", False):
+                    _bump_filtered()
+                    continue
+                if rated_filter == "casual" and g.get("rated", False):
+                    _bump_filtered()
+                    continue
+
                 white = g.get("white") or {}
                 black = g.get("black") or {}
-                tc_raw = str(g.get("time_control") or "")
-                tc_class = g.get("time_class") or parse_time_control(tc_raw)[0]
+                w_name = white.get("username") or ""
+                b_name = black.get("username") or ""
+                if not _matches_user_color(w_name, b_name, username, color):
+                    _bump_filtered()
+                    continue
+
                 parsed = parse_pgn_text(pgn_str)
                 if not parsed:
                     continue
                 item = parsed[0]
+                if min_plies > 0 and int(item.get("total_plies") or 0) < min_plies:
+                    _bump_filtered()
+                    continue
                 item["source"] = "chesscom"
                 item["environment"] = "online"
                 item["external_id"] = g.get("url") or item.get("external_id")
@@ -452,8 +544,8 @@ async def iter_chesscom_games_since(
                     dt = datetime.fromtimestamp(int(end_ts), tz=timezone.utc)
                     item["played_at"] = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
                     item["date"] = dt.strftime("%Y.%m.%d")
-                item["white"] = white.get("username") or item["white"]
-                item["black"] = black.get("username") or item["black"]
+                item["white"] = w_name or item["white"]
+                item["black"] = b_name or item["black"]
                 item["white_elo"] = white.get("rating") or item["white_elo"]
                 item["black_elo"] = black.get("rating") or item["black_elo"]
                 item["time_class"] = tc_class
@@ -468,26 +560,46 @@ async def iter_lichess_games_since(
     username: str,
     since_date: str | None = None,
     *,
+    until_date: str | None = None,
+    time_classes: list[str] | None = None,
+    rated_filter: str = "all",
+    min_moves: int = 0,
+    color: str = "both",
+    stats_out: dict[str, int] | None = None,
     token: str = "",
     max_games: int | None = None,
     max_retries: int = 4,
     base_delay: float = 0.25,
     client: httpx.AsyncClient | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
-    """Stream Lichess games as NDJSON down to hard `since_date` (YYYY-MM-DD) cutoff."""
+    """Stream Lichess games as NDJSON with date range and exclusion filters."""
     clean_user = username.strip()
     if not clean_user:
         return
 
     cutoff_dt = _parse_since_date(since_date)
+    until_dt = _parse_until_date(until_date)
+    allowed_tcs = _normalize_time_classes(time_classes)
+    min_plies = max(0, int(min_moves)) * 2
+
+    def _bump_filtered() -> None:
+        if stats_out is not None:
+            stats_out["filtered_out"] = stats_out.get("filtered_out", 0) + 1
+
     params: dict[str, str] = {
         "clocks": "true",
         "opening": "true",
         "pgnInJson": "true",
-        "perfType": "ultraBullet,bullet,blitz,rapid,classical,correspondence",
+        "perfType": _lichess_perf_types(allowed_tcs),
     }
     if cutoff_dt is not None:
         params["since"] = str(int(cutoff_dt.timestamp() * 1000))
+    if until_dt is not None:
+        params["until"] = str(int(until_dt.timestamp() * 1000))
+    if rated_filter == "rated":
+        params["rated"] = "true"
+    elif rated_filter == "casual":
+        params["rated"] = "false"
     if max_games is not None and max_games > 0:
         params["max"] = str(int(max_games))
 
@@ -526,15 +638,37 @@ async def iter_lichess_games_since(
                     pgn_str = data.get("pgn")
                     if not pgn_str:
                         continue
+
+                    speed = str(data.get("speed") or "").lower()
+                    if speed == "ultrabullet":
+                        speed = "bullet"
+                    if allowed_tcs is not None and speed and speed not in allowed_tcs:
+                        _bump_filtered()
+                        continue
+
+                    if rated_filter == "rated" and data.get("rated") is False:
+                        _bump_filtered()
+                        continue
+                    if rated_filter == "casual" and data.get("rated") is True:
+                        _bump_filtered()
+                        continue
+
+                    players = data.get("players") or {}
+                    w_p = players.get("white") or {}
+                    b_p = players.get("black") or {}
+                    w_user = (w_p.get("user") or {}).get("name") or ""
+                    b_user = (b_p.get("user") or {}).get("name") or ""
+                    if not _matches_user_color(w_user, b_user, username, color):
+                        _bump_filtered()
+                        continue
+
                     parsed = parse_pgn_text(pgn_str)
                     if not parsed:
                         continue
                     item = parsed[0]
-                    players = data.get("players") or {}
-                    w_p = players.get("white") or {}
-                    b_p = players.get("black") or {}
-                    w_user = (w_p.get("user") or {}).get("name")
-                    b_user = (b_p.get("user") or {}).get("name")
+                    if min_plies > 0 and int(item.get("total_plies") or 0) < min_plies:
+                        _bump_filtered()
+                        continue
                     item["source"] = "lichess"
                     item["environment"] = "online"
                     item["external_id"] = (
@@ -551,7 +685,7 @@ async def iter_lichess_games_since(
                     item["black"] = b_user or item["black"]
                     item["white_elo"] = w_p.get("rating") or item["white_elo"]
                     item["black_elo"] = b_p.get("rating") or item["black_elo"]
-                    item["time_class"] = data.get("speed") or item["time_class"]
+                    item["time_class"] = speed or item["time_class"]
                     opening = data.get("opening") or {}
                     if opening.get("eco"):
                         item["eco"] = opening["eco"]

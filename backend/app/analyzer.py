@@ -13,7 +13,7 @@ import chess
 import chess.pgn
 
 from .classifier import classify_move
-from .config import ANALYSIS_PRESETS
+from .config import ANALYSIS_PRESETS, resolve_analysis_preset
 from .db import get_conn, get_settings
 from .endgames import classify_endgame
 from .engine import EngineManager
@@ -260,10 +260,16 @@ class AnalysisCoordinator:
             return
 
         settings = get_settings()
-        chosen_preset_key = preset_name or settings.get("preset") or "balanced"
+        requested_preset_key = preset_name or settings.get("preset") or "balanced"
+        row_keys = row.keys()
+        chosen_preset_key = resolve_analysis_preset(
+            requested_preset_key,
+            time_class=row["time_class"] if "time_class" in row_keys else None,
+            environment=row["environment"] if "environment" in row_keys else None,
+        )
         preset = ANALYSIS_PRESETS.get(chosen_preset_key, ANALYSIS_PRESETS["balanced"])
         target_depth = int(custom_depth or preset["depth"])
-        time_limit = max(0.15, preset["movetime_ms"] / 1000.0)
+        time_limit = max(0.08, preset["movetime_ms"] / 1000.0)
         if custom_depth and custom_depth > preset["depth"]:
             time_limit = max(time_limit, 1.8)
         multipv = int(preset["multipv"])
@@ -489,6 +495,7 @@ class AnalysisCoordinator:
             "duration_seconds": round(time.monotonic() - t_start, 2),
             "target_depth": target_depth,
             "preset": chosen_preset_key,
+            "requested_preset": requested_preset_key,
             "book_end_ply": book_end_ply,
             "middlegame_start_ply": mg_start,
             "endgame_start_ply": eg_start,

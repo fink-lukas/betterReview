@@ -86,7 +86,17 @@ def is_piece_sacrifice(
     # Case 1: The moved non-pawn piece lands on a square where opponent captures favorably
     if moved_piece.piece_type != chess.PAWN:
         moved_val = PIECE_VALUE[moved_piece.piece_type]
-        opp_min_att = _least_attacker_value(board_after, move.to_square, opp)
+        legal_captures = [
+            m for m in board_after.legal_moves if m.to_square == move.to_square
+        ]
+        opp_min_att = min(
+            (
+                PIECE_VALUE[p.piece_type]
+                for m in legal_captures
+                if (p := board_after.piece_at(m.from_square)) is not None
+            ),
+            default=None,
+        )
         if opp_min_att is not None:
             defenders = board_after.attackers(mover, move.to_square)
             net_loss = moved_val - captured_val
@@ -116,11 +126,14 @@ def is_piece_sacrifice(
             pass
 
     # Case 3: Newly exposed hanging piece worth >= 3
+    capturable_squares = {m.to_square for m in board_after.legal_moves}
     for sq in chess.SQUARES:
         piece = board_after.piece_at(sq)
         if piece is None or piece.color != mover or piece.piece_type in (chess.PAWN, chess.KING):
             continue
         if sq == move.to_square:
+            continue
+        if sq not in capturable_squares:
             continue
         # Was this square already hanging before?
         was_def = bool(board_before.attackers(mover, sq))
@@ -141,11 +154,16 @@ def _detect_hanging_piece_note(
     """Short note if mover left a non-pawn piece undefended and attacked."""
     opp = not mover
     worst: tuple[int, str] | None = None
+    capturable_squares = {m.to_square for m in board_after.legal_moves}
     for sq in chess.SQUARES:
         piece = board_after.piece_at(sq)
         if piece is None or piece.color != mover or piece.piece_type in (chess.PAWN, chess.KING):
             continue
-        if board_after.attackers(opp, sq) and not board_after.attackers(mover, sq):
+        if (
+            board_after.attackers(opp, sq)
+            and not board_after.attackers(mover, sq)
+            and sq in capturable_squares
+        ):
             val = PIECE_VALUE[piece.piece_type]
             label = f"{PIECE_NAME[piece.piece_type]} on {chess.square_name(sq)}"
             if worst is None or val > worst[0]:

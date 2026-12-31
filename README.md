@@ -19,23 +19,24 @@ On first launch:
 
 - **Native Stockfish 19 Dual-Engine Architecture**: dedicated multi-threaded batch analyzer (`_analyzer_engine`) isolated from the responsive live MultiPV explorer / retry / endgame play-out engine (`_explorer_engine`).
 - **Game Review & Tactile Feedback**:
-  - Animated vertical Eval Bar, on-square classification badges (`!!`, `!`, `★`, `?!`, `×`, `?`, `??`, `B`), Web Audio sound synthesizer, interactive Eval Graph with phase dividers, **Show Line** refutation playback, and **Retry Move** mode.
+  - Animated vertical Eval Bar, on-square classification badges (`!!`, `!`, `★`, `?!`, `×`, `?`, `??`, `B`), Web Audio sound synthesizer, interactive Eval Graph with phase dividers and hover/drag ply scrubbing, **Show Line** refutation playback, **Retry Move** mode, and a pawn **Underpromotion Picker** (`Q`/`R`/`B`/`N`).
+  - **Annotated PGN Export & Copy FEN**: export any analyzed game with preserved headers, accuracy/FIDE summary, `[%eval]` and `[%clk]` tags, NAG symbols, human comments, and refutation sidelines directly from Review.
   - **Summary Report Card**: animated accuracy %, estimated game FIDE rating, Opening / Middlegame / Endgame accuracy split, clickable move tallies, and re-run at deeper presets.
 - **Online vs. OTB Separation & Metadata**:
   - Auto-detects `Online` vs. `OTB` on import (with explicit override on PGN import), parses multi-stage OTB classical time controls (`40/5400+30:1800+30`) and correspondence (`1/259200`), and supports starring, tagging, and personal notes directly from Library or Review.
 - **Server-Side Library (`Library` tab)**:
-  - Fast SQLite-backed search, multi-column sorting (`Played`, `Opening`, `Accuracy`, `Est. FIDE`, `Opponent Elo`, `Moves / ??`), quick filters (`Online/OTB`, speed, status, W/D/L, color), collapsible advanced filters (date range, ECO prefix, accuracy range, starred, has brilliant, has blunders), pagination, and **Queue Next 25** batch analysis.
+  - Fast SQLite-backed search, multi-column sorting (`Played`, `Opening`, `Accuracy`, `Est. FIDE`, `Opponent Elo`, `Moves / ??`), quick filters (`Online/OTB`, speed, status, W/D/L, color), collapsible advanced filters (date range, ECO prefix, accuracy range, starred, has brilliant, has blunders), pagination, **Queue Next 25** batch analysis, **Delete Selected** batch delete, and per-row **Cancel Analysis**.
 - **Bulk "Import All" with Hard Date Cutoff**:
   - In **Import → Chess.com / Lichess → Import All Since Date**, import games down to any cutoff date (1/3/6/12 months, All time, or exact date) in the background with rate-limit pacing, HTTP 429 retry, deduplication, and persistent live progress + Cancel button.
   - Bulk-imported games are indexed immediately with ECO openings and `opening_transitions` without triggering runaway Stockfish queues (default `Do not auto-analyze`; optional newest 10/25).
 - **Interactive Opening Tree Explorer (`Openings` tab)**:
   - Transposition-aware (`board.epd()`) repertoire explorer covering both analyzed and unanalyzed games.
-  - Free-play legal-move board with top-3 move arrows (green = your moves, blue = opponent responses), breadcrumb navigation, **Explorer** moves table + local ECO Theory + live Stockfish MultiPV + optional Lichess Masters DB, bounded cycle-free **Tree** view with **Problem Line** detection, and **Games** list jumping directly into Review at the matching ply.
+  - Free-play legal-move board with top-3 move arrows (green = your moves, blue = opponent responses), `As White` / `As Black` / `Both` perspective switcher, **Set FEN** position loader, breadcrumb navigation (preserved when jumping into **Tree** nodes), **Explorer** moves table + local ECO Theory + live Stockfish MultiPV + optional Lichess Masters DB, bounded cycle-free **Tree** view with **Problem Line** detection, and **Games** list jumping directly into Review at the matching ply.
 - **Insights & Diagnostics (`Insights` tab)**:
   - Calibrated multi-game FIDE estimate (`± margin`), phase strength, Online vs. OTB filtering, FIDE / Accuracy trend chart, opening repertoire breakdown, time-trouble / impulsive-move analysis (from PGN `%clk` tags), advantage conversion & defense rates, and **Endgame Breakdown** by canonical endgame type (11 categories).
 - **Custom Studies Studio (`Studies` tab — SM-2 Spaced Repetition)**:
   - **Opening Studies**: clusters recurring opening mistakes by `epd()` ranked by impact (`occurrences × avg_win_drop`) with multi-move training lines built from your most common opponent replies and Stockfish PVs.
-  - **Endgame Studies**: interactive **Play-Out vs. Stockfish** with explicit objective (`Convert` or `Defend`), difficulty selector (`Club` / `Strong` / `Max`), optional Syzygy / Lichess 7-piece tablebase WDL checks, Hint, Undo, Restart, and Finish controls.
+  - **Endgame Studies**: interactive **Play-Out vs. Stockfish** with explicit objective (`Convert` or `Defend`), difficulty selector (`Club` / `Strong` / `Max`), optional Syzygy / Lichess 7-piece tablebase WDL checks, dynamic current-position **Hint** (tablebase or Stockfish), target-move completion scoring, Undo, Restart, and Finish controls.
   - **Tactical Blunders**: middlegame blunder drills integrated into the same SM-2 spaced-repetition queue.
 
 ## Optional Settings

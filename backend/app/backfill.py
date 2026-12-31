@@ -107,14 +107,18 @@ def backfill_game_metadata(opening_book: OpeningBook | None = None) -> int:
                     updates["time_class"] = tc_class
 
             if opening_book is not None and pgn_game is not None and not row["eco"]:
-                moves = list(pgn_game.mainline_moves())
-                eco, op_name, book_end = opening_book.match_game_opening(moves)
-                if eco:
-                    updates["eco"] = eco
-                if op_name and not row["opening_name"]:
-                    updates["opening_name"] = op_name
-                if book_end and not row["book_end_ply"]:
-                    updates["book_end_ply"] = book_end
+                if not headers.get("FEN") and headers.get("SetUp") != "1":
+                    try:
+                        moves = list(pgn_game.mainline_moves())
+                        eco, op_name, book_end = opening_book.match_game_opening(moves)
+                        if eco:
+                            updates["eco"] = eco
+                        if op_name and not row["opening_name"]:
+                            updates["opening_name"] = op_name
+                        if book_end and not row["book_end_ply"]:
+                            updates["book_end_ply"] = book_end
+                    except Exception as exc:
+                        logger.warning("Failed to match opening for %s: %s", row["id"], exc)
 
             if row["summary_json"] and row["white_blunders"] is None:
                 counts = _extract_counts_from_summary(row["summary_json"])

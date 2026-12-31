@@ -7,6 +7,8 @@ import {
   ChevronLast,
   ChevronLeft,
   ChevronRight,
+  Copy,
+  Download,
   FlipVertical2,
   Pause,
   Play,
@@ -110,6 +112,11 @@ export function ReviewView({
   const [showLineActive, setShowLineActive] = useState(false);
   const [lineStep, setLineStep] = useState(0);
 
+  // Free variation exploration on the board
+  const [exploreMoves, setExploreMoves] = useState<
+    Array<{ fen: string; san: string; uci: string; lastMove: [string, string] }>
+  >([]);
+
   // Notes / tags popover
   const [showNotes, setShowNotes] = useState(false);
   const [notesDraft, setNotesDraft] = useState("");
@@ -123,26 +130,35 @@ export function ReviewView({
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const prevGameIdRef = useRef<string | null>(null);
+  const prevInitialPlyRef = useRef<number | null | undefined>(null);
+
+  const hasExplore = exploreMoves.length > 0;
 
   // Compute responsive square board size cleanly inside viewport
   useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
     const updateSize = () => {
-      const el = stageRef.current;
-      if (!el) return;
       const availW = el.clientWidth - 88;
-      const availH = el.clientHeight - 134;
-      const s = Math.max(300, Math.min(680, Math.floor(Math.min(availW, availH))));
+      const availH = el.clientHeight - (hasExplore ? 182 : 138);
+      const s = Math.max(300, Math.min(780, Math.floor(Math.min(availW, availH))));
       setBoardSize(s);
     };
     updateSize();
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(el);
     window.addEventListener("resize", updateSize);
-    return () => window.removeEventListener("resize", updateSize);
-  }, [game?.id]);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", updateSize);
+    };
+  }, [game?.id, hasExplore]);
 
-  // Reset ply & modes when switching games
+  // Reset ply & modes when switching games, or jump when initialPly changes on the same game
   useEffect(() => {
     if (game?.id !== prevGameIdRef.current) {
       prevGameIdRef.current = game?.id ?? null;
+      prevInitialPlyRef.current = initialPly;
       setCurrentPly(initialPly !== null && initialPly !== undefined ? initialPly : 0);
       setPlaying(false);
       setRetryPly(null);
@@ -150,6 +166,7 @@ export function ReviewView({
       setRetryFen(null);
       setShowLineActive(false);
       setPreviewArrow(null);
+      setExploreMoves([]);
       // Auto-orient to configured username if playing Black
       if (game && settings.my_usernames.length > 0) {
         const lower = settings.my_usernames.map((u) => u.trim().toLowerCase());
@@ -161,6 +178,22 @@ export function ReviewView({
       } else {
         setOrientation("white");
       }
+    } else if (
+      initialPly !== null &&
+      initialPly !== undefined &&
+      initialPly !== prevInitialPlyRef.current
+    ) {
+      prevInitialPlyRef.current = initialPly;
+      setCurrentPly(initialPly);
+      setPlaying(false);
+      setRetryPly(null);
+      setRetryStatus("idle");
+      setRetryFen(null);
+      setShowLineActive(false);
+      setPreviewArrow(null);
+      setExploreMoves([]);
+    } else {
+      prevInitialPlyRef.current = initialPly;
     }
   }, [game, initialPly, settings.my_usernames]);
 
@@ -257,6 +290,7 @@ export function ReviewView({
     setShowLineActive(false);
     setLineStep(0);
     setPreviewArrow(null);
+    setExploreMoves([]);
   }, []);
 
   const goToPly = useCallback(
@@ -325,6 +359,7 @@ export function ReviewView({
     if (!curPlyData || !prevPlyData || !curPlyData.best_move_uci) return;
     setPlaying(false);
     setShowLineActive(false);
+    setExploreMoves([]);
     setRetryPly(curPlyData.ply);
     setRetryStatus("idle");
     setRetryFeedback(`Find a better move for ${curPlyData.side === "white" ? "White" : "Black"} than ${curPlyData.san}.`);
@@ -333,13 +368,15 @@ export function ReviewView({
   }, [curPlyData, prevPlyData]);
 
   const handleRetryMove = useCallback(
-    async (from: string, to: string) => {
+    async (from: string, to: string, promo?: "q" | "r" | "b" | "n") => {
       if (retryPly === null || !prevPlyData || !curPlyData) return;
       const chess = new Chess(prevPlyData.fen);
-      let promotion: string | undefined;
-      const piece = chess.get(from as Square);
-      if (piece?.type === "p" && (to[1] === "8" || to[1] === "1")) {
-        promotion = "q";
+      let promotion: string | undefined = promo;
+      if (!promotion) {
+        const piece = chess.get(from as Square);
+        if (piece?.type === "p" && (to[1] === "8" || to[1] === "1")) {
+          promotion = "q";
+        }
       }
       let mv;
       try {
@@ -386,6 +423,70 @@ export function ReviewView({
     [retryPly, prevPlyData, curPlyData, settings.sound_enabled]
   );
 
+  const handleBoardMove = useCallback(
+    (from: string, to: string, promo?: "q" | "r" | "b" | "n") => {
+      if (retryPly !== null) {
+        void handleRetryMove(from, to, promo);
+        return;
+      }
+      if (!curPlyData) return;
+      const baseFen =
+        showLineActive && linePositions.length > 0
+          ? linePositions[Math.min(lineStep, linePositions.length - 1)].fen
+          : exploreMoves.length > 0
+            ? exploreMoves[exploreMoves.length - 1].fen
+            : curPlyData.fen || START_FEN;
+      let chess: Chess;
+      try {
+        chess = new Chess(baseFen);
+      } catch {
+        return;
+      }
+      let promotion: string | undefined = promo;
+      if (!promotion) {
+        const piece = chess.get(from as Square);
+        if (piece?.type === "p" && (to[1] === "8" || to[1] === "1")) {
+          promotion = "q";
+        }
+      }
+      let mv;
+      try {
+        mv = chess.move({ from, to, promotion });
+      } catch {
+        return;
+      }
+      if (!mv) return;
+      setPlaying(false);
+      setPreviewArrow(null);
+      if (showLineActive) {
+        setShowLineActive(false);
+        setLineStep(0);
+        setExploreMoves([
+          {
+            fen: chess.fen(),
+            san: mv.san,
+            uci: `${mv.from}${mv.to}${mv.promotion || ""}`,
+            lastMove: [mv.from, mv.to],
+          },
+        ]);
+      } else {
+        setExploreMoves((prev) => [
+          ...prev,
+          {
+            fen: chess.fen(),
+            san: mv.san,
+            uci: `${mv.from}${mv.to}${mv.promotion || ""}`,
+            lastMove: [mv.from, mv.to],
+          },
+        ]);
+      }
+      setPanelTab("engine");
+      setEngineEnabled(true);
+      playMoveSound({ san: mv.san, enabled: settings.sound_enabled });
+    },
+    [retryPly, handleRetryMove, showLineActive, linePositions, lineStep, curPlyData, exploreMoves, settings.sound_enabled]
+  );
+
   // Next / Prev Key Moment
   const jumpNextKey = useCallback(() => {
     const next = keyMoments.find((p) => p > clampedPly);
@@ -426,7 +527,12 @@ export function ReviewView({
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
         setPlaying(false);
-        goToPly(clampedPly - 1, true);
+        if (exploreMoves.length > 0) {
+          setExploreMoves((prev) => prev.slice(0, -1));
+          setPreviewArrow(null);
+        } else {
+          goToPly(clampedPly - 1, true);
+        }
       } else if (e.key === "Home" || e.key === "ArrowUp") {
         e.preventDefault();
         setPlaying(false);
@@ -450,14 +556,13 @@ export function ReviewView({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [game, clampedPly, maxPly, goToPly, jumpNextKey, curPlyData, startRetry, exitSpecialModes]);
+  }, [game, clampedPly, maxPly, goToPly, jumpNextKey, curPlyData, startRetry, exitSpecialModes, exploreMoves.length]);
 
-  // Memoize derived board state so unrelated re-renders (e.g. WebSocket ticks/toasts) don't reset Chessground
+  // Memoize derived board state so unrelated re-renders (e.g. WebSocket ticks/toasts/arrows) don't reset Chessground
   const boardState = useMemo(() => {
     let displayFen = curPlyData?.fen || START_FEN;
     let displayLastMove = uciToPair(curPlyData?.uci);
     let displayBadge: { square: string; classification: Classification } | null = null;
-    const shapes: DrawShape[] = [];
     let interactive = false;
     let movableDests: Map<Key, Key[]> | undefined;
     let turnColor: "white" | "black" = "white";
@@ -481,38 +586,38 @@ export function ReviewView({
       const step = linePositions[Math.min(lineStep, linePositions.length - 1)];
       displayFen = step.fen;
       displayLastMove = step.lastMove;
-    } else {
-      if (curPlyData?.classification && curPlyData.uci) {
-        displayBadge = {
-          square: curPlyData.uci.slice(2, 4),
-          classification: curPlyData.classification,
-        };
+      try {
+        const legal = computeLegalDests(displayFen);
+        turnColor = legal.turn;
+        inCheck = legal.inCheck;
+        if (legal.dests.size > 0) {
+          interactive = true;
+          movableDests = legal.dests;
+        }
+      } catch {
+        // ignore
       }
-      if (previewArrow) {
-        shapes.push({
-          orig: previewArrow[0] as Key,
-          dest: previewArrow[1] as Key,
-          brush: "blue",
-        });
-      } else if (
-        curPlyData &&
-        curPlyData.best_move_uci &&
-        curPlyData.best_move_uci !== curPlyData.uci &&
-        ["inaccuracy", "miss", "mistake", "blunder"].includes(curPlyData.classification || "")
-      ) {
-        const pair = uciToPair(curPlyData.best_move_uci);
-        if (pair) {
-          shapes.push({
-            orig: pair[0] as Key,
-            dest: pair[1] as Key,
-            brush: "green",
-          });
+    } else {
+      const exploreTail = exploreMoves.length > 0 ? exploreMoves[exploreMoves.length - 1] : null;
+      if (exploreTail) {
+        displayFen = exploreTail.fen;
+        displayLastMove = exploreTail.lastMove;
+      } else {
+        if (curPlyData?.classification && curPlyData.uci) {
+          displayBadge = {
+            square: curPlyData.uci.slice(2, 4),
+            classification: curPlyData.classification,
+          };
         }
       }
       try {
-        const ch = new Chess(displayFen);
-        turnColor = ch.turn() === "w" ? "white" : "black";
-        inCheck = ch.inCheck();
+        const legal = computeLegalDests(displayFen);
+        turnColor = legal.turn;
+        inCheck = legal.inCheck;
+        if (legal.dests.size > 0) {
+          interactive = true;
+          movableDests = legal.dests;
+        }
       } catch {
         // ignore
       }
@@ -522,7 +627,6 @@ export function ReviewView({
       displayFen,
       displayLastMove,
       displayBadge,
-      shapes,
       interactive,
       movableDests,
       turnColor,
@@ -538,8 +642,37 @@ export function ReviewView({
     showLineActive,
     linePositions,
     lineStep,
-    previewArrow,
+    exploreMoves,
   ]);
+
+  const shapes = useMemo<DrawShape[]>(() => {
+    if (retryPly !== null || showLineActive) return [];
+    const out: DrawShape[] = [];
+    const exploreTail = exploreMoves.length > 0 ? exploreMoves[exploreMoves.length - 1] : null;
+    if (previewArrow) {
+      out.push({
+        orig: previewArrow[0] as Key,
+        dest: previewArrow[1] as Key,
+        brush: "blue",
+      });
+    } else if (
+      !exploreTail &&
+      curPlyData &&
+      curPlyData.best_move_uci &&
+      curPlyData.best_move_uci !== curPlyData.uci &&
+      ["inaccuracy", "miss", "mistake", "blunder"].includes(curPlyData.classification || "")
+    ) {
+      const pair = uciToPair(curPlyData.best_move_uci);
+      if (pair) {
+        out.push({
+          orig: pair[0] as Key,
+          dest: pair[1] as Key,
+          brush: "green",
+        });
+      }
+    }
+    return out;
+  }, [retryPly, showLineActive, exploreMoves, previewArrow, curPlyData]);
 
   // Empty state when no game is selected
   if (!game) {
@@ -566,7 +699,6 @@ export function ReviewView({
     displayFen,
     displayLastMove,
     displayBadge,
-    shapes,
     interactive,
     movableDests,
     turnColor,
@@ -643,12 +775,24 @@ export function ReviewView({
           {renderPlayerStrip(topColor)}
 
           <div className="board-row">
-            <EvalBar
-              evalCp={curPlyData?.eval_cp ?? 0}
-              mateIn={curPlyData?.mate_in ?? null}
-              orientation={orientation}
-              height={boardSize}
-            />
+            <div
+              style={{
+                opacity: exploreMoves.length > 0 ? 0.45 : 1,
+                transition: "opacity 140ms ease",
+              }}
+              title={
+                exploreMoves.length > 0
+                  ? "Evaluation bar shows the game position (open Engine tab for live variation eval)"
+                  : undefined
+              }
+            >
+              <EvalBar
+                evalCp={curPlyData?.eval_cp ?? 0}
+                mateIn={curPlyData?.mate_in ?? null}
+                orientation={orientation}
+                height={boardSize}
+              />
+            </div>
             <ChessBoard
               fen={displayFen}
               size={boardSize}
@@ -661,13 +805,13 @@ export function ReviewView({
               interactive={interactive}
               turnColor={turnColor}
               movableDests={movableDests}
-              onMove={handleRetryMove}
+              onMove={handleBoardMove}
             />
           </div>
 
           {renderPlayerStrip(botColor)}
 
-          <div className="controls-bar" style={{ paddingLeft: 38 }}>
+          <div className="controls-bar" style={{ paddingLeft: 38, flexWrap: "wrap" }}>
             <div className="controls-group">
               <button className="icon-btn" title="Start (Home)" onClick={() => { setPlaying(false); goToPly(0, false); }}>
                 <ChevronFirst size={17} />
@@ -765,6 +909,67 @@ export function ReviewView({
                   </div>
                 </>
               )}
+              <button
+                className="btn btn-sm btn-ghost"
+                style={{ padding: "4px 6px", fontSize: 11.5 }}
+                title="Copy current position FEN"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(displayFen);
+                    onToast("FEN copied to clipboard.");
+                  } catch {
+                    onToast("Failed to copy FEN.", true);
+                  }
+                }}
+              >
+                <Copy size={13} />
+                Copy FEN
+              </button>
+              <button
+                className="btn btn-sm btn-ghost"
+                style={{ padding: "4px 6px", fontSize: 11.5 }}
+                title="Copy game PGN to clipboard"
+                onClick={async () => {
+                  try {
+                    if (!game.pgn) {
+                      onToast("No PGN available for this game.", true);
+                      return;
+                    }
+                    await navigator.clipboard.writeText(game.pgn);
+                    onToast("PGN copied to clipboard.");
+                  } catch {
+                    onToast("Failed to copy PGN.", true);
+                  }
+                }}
+              >
+                <Copy size={13} />
+                Copy PGN
+              </button>
+              <button
+                className="btn btn-sm btn-ghost"
+                style={{ padding: "4px 6px", fontSize: 11.5 }}
+                title="Export annotated PGN"
+                onClick={async () => {
+                  try {
+                    const res = await api.exportAnnotatedPgn(game.id);
+                    const blob = new Blob([res.pgn], { type: "application/x-chess-pgn;charset=utf-8" });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement("a");
+                    a.href = url;
+                    a.download = res.filename;
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                    URL.revokeObjectURL(url);
+                    onToast(`Exported ${res.filename}.`);
+                  } catch (err) {
+                    onToast((err as Error).message, true);
+                  }
+                }}
+              >
+                <Download size={13} />
+                Export PGN
+              </button>
               <button className="icon-btn" title="Previous key moment" disabled={keyMoments.length === 0} onClick={jumpPrevKey}>
                 <SkipBack size={15} />
               </button>
@@ -781,19 +986,86 @@ export function ReviewView({
             </div>
           </div>
 
+          {exploreMoves.length > 0 && (
+            <div className="explore-bar" style={{ marginLeft: 38, width: boardSize }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
+                <span style={{ color: "#a9d679", fontWeight: 700, fontSize: 11.5, textTransform: "uppercase", letterSpacing: "0.04em" }}>
+                  Variation
+                </span>
+                <span className="num" style={{ color: "var(--text)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {exploreMoves
+                    .map((m, i) => {
+                      const plyNum = clampedPly + i + 1;
+                      const moveNum = Math.ceil(plyNum / 2);
+                      const isWhite = plyNum % 2 === 1;
+                      if (isWhite) return `${moveNum}. ${m.san}`;
+                      return i === 0 ? `${moveNum}... ${m.san}` : m.san;
+                    })
+                    .join(" ")}
+                </span>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                {(!engineEnabled || panelTab !== "engine") && (
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => {
+                      setPanelTab("engine");
+                      setEngineEnabled(true);
+                    }}
+                  >
+                    Engine
+                  </button>
+                )}
+                <button
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => {
+                    setExploreMoves((prev) => prev.slice(0, -1));
+                    setPreviewArrow(null);
+                  }}
+                >
+                  Undo
+                </button>
+                <button
+                  className="btn btn-sm btn-primary"
+                  onClick={() => {
+                    setExploreMoves([]);
+                    setPreviewArrow(null);
+                  }}
+                >
+                  Back to game (Esc)
+                </button>
+              </div>
+            </div>
+          )}
+
           {isAnalyzing && (
             <div className="analysis-inline-banner" style={{ marginLeft: 38 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, fontSize: 12 }}>
                 <span style={{ fontWeight: 600 }}>
                   Analyzing with {engineName}...{" "}
                   <span className="num" style={{ color: "var(--text-muted)" }}>
                     {progress?.current_ply ?? 0}/{progress?.total_plies || game.total_plies}
                   </span>
                 </span>
-                <span className="num" style={{ color: "var(--text-muted)" }}>
-                  d{progress?.depth ?? 0} · {formatNps(progress?.nps)}
-                  {progress?.eta_seconds ? ` · ~${progress.eta_seconds.toFixed(0)}s` : ""}
-                </span>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span className="num" style={{ color: "var(--text-muted)" }}>
+                    d{progress?.depth ?? 0} · {formatNps(progress?.nps)}
+                    {progress?.eta_seconds ? ` · ~${progress.eta_seconds.toFixed(0)}s` : ""}
+                  </span>
+                  <button
+                    className="btn btn-sm btn-danger"
+                    onClick={async () => {
+                      try {
+                        await api.cancelAnalysis(game.id);
+                        onToast("Analysis cancelled.");
+                      } catch (err) {
+                        onToast((err as Error).message, true);
+                      }
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
               </div>
               <div className="progress-track">
                 <div

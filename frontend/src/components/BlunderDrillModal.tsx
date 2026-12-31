@@ -76,14 +76,15 @@ export function BlunderDrillModal({
     setStatus("idle");
   };
 
-  const handleMove = async (from: string, to: string) => {
+  const handleMove = async (from: string, to: string, promo?: "q" | "r" | "b" | "n") => {
     if (resetTimerRef.current !== null) {
       window.clearTimeout(resetTimerRef.current);
       resetTimerRef.current = null;
     }
     const ch = new Chess(drill.fen_before);
     const piece = ch.get(from as Square);
-    const promotion = piece?.type === "p" && (to[1] === "8" || to[1] === "1") ? "q" : undefined;
+    const promotion =
+      promo || (piece?.type === "p" && (to[1] === "8" || to[1] === "1") ? "q" : undefined);
     let mv;
     try {
       mv = ch.move({ from, to, promotion });
@@ -157,7 +158,7 @@ export function BlunderDrillModal({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal wide" onClick={(e) => e.stopPropagation()}>
+      <div className="modal wide" role="dialog" aria-modal="true" aria-label="Blunder Drill" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <div className="modal-title num">
             Blunder Drill {idx + 1} / {drills.length}

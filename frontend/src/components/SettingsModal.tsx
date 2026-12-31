@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { X } from "lucide-react";
 import type { HealthInfo, Settings } from "../types";
+import { BUILTIN_BOARDS, LICHESS_BOARDS, LICHESS_PIECE_SETS, formatPieceSetLabel } from "../utils/themes";
 
 interface SettingsModalProps {
   settings: Settings;
@@ -9,11 +10,22 @@ interface SettingsModalProps {
   onClose: () => void;
 }
 
+const LICHESS_COLOR_PRESETS: Array<{ label: string; light: string; dark: string }> = [
+  { label: "Lichess Brown", light: "#f0d9b5", dark: "#b58863" },
+  { label: "Lichess Blue", light: "#dee3e6", dark: "#8ca2ad" },
+  { label: "Lichess Green", light: "#ffffdd", dark: "#86a666" },
+  { label: "Lichess Purple", light: "#9f90b0", dark: "#7d4a8d" },
+  { label: "Lichess Grey", light: "#b8b8b8", dark: "#7d7d7d" },
+];
+
 export function SettingsModal({ settings, health, onSave, onClose }: SettingsModalProps) {
   const [threads, setThreads] = useState(settings.threads);
   const [hashMb, setHashMb] = useState(settings.hash_mb);
   const [preset, setPreset] = useState<Settings["preset"]>(settings.preset);
   const [boardTheme, setBoardTheme] = useState<Settings["board_theme"]>(settings.board_theme);
+  const [pieceSet, setPieceSet] = useState<Settings["piece_set"]>(settings.piece_set || "cburnett");
+  const [boardLightColor, setBoardLightColor] = useState(settings.board_light_color || "#eeeed2");
+  const [boardDarkColor, setBoardDarkColor] = useState(settings.board_dark_color || "#769656");
   const [soundEnabled, setSoundEnabled] = useState(settings.sound_enabled);
   const [usernamesText, setUsernamesText] = useState(settings.my_usernames.join(", "));
   const [enginePath, setEnginePath] = useState(settings.engine_path);
@@ -37,6 +49,9 @@ export function SettingsModal({ settings, health, onSave, onClose }: SettingsMod
         hash_mb: hashMb,
         preset,
         board_theme: boardTheme,
+        piece_set: pieceSet,
+        board_light_color: boardLightColor,
+        board_dark_color: boardDarkColor,
         sound_enabled: soundEnabled,
         my_usernames,
         engine_path: enginePath.trim() || settings.engine_path,
@@ -53,7 +68,7 @@ export function SettingsModal({ settings, health, onSave, onClose }: SettingsMod
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" style={{ maxWidth: 520 }} onClick={(e) => e.stopPropagation()}>
+      <div className="modal" role="dialog" aria-modal="true" aria-label="Settings" style={{ maxWidth: 540 }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <div className="modal-title">Settings</div>
           <button className="icon-btn" onClick={onClose}>
@@ -103,6 +118,8 @@ export function SettingsModal({ settings, health, onSave, onClose }: SettingsMod
                 value={preset}
                 onChange={(e) => setPreset(e.target.value as Settings["preset"])}
               >
+                <option value="auto">Auto (by time control)</option>
+                <option value="quick">Quick (depth 12)</option>
                 <option value="fast">Fast (depth 16)</option>
                 <option value="balanced">Balanced (depth 20)</option>
                 <option value="deep">Deep (depth 24)</option>
@@ -110,31 +127,122 @@ export function SettingsModal({ settings, health, onSave, onClose }: SettingsMod
             </div>
           </div>
 
+          {preset === "auto" && (
+            <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: -6 }}>
+              Bullet → d12 (80 ms) · Blitz → d16 (180 ms) · Rapid → d20 (450 ms) · Classical / OTB → d24 (1.2 s)
+            </div>
+          )}
+
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
             <div className="field-row">
               <label className="field-label">Board Theme</label>
               <select
                 className="select"
                 value={boardTheme}
-                onChange={(e) => setBoardTheme(e.target.value as Settings["board_theme"])}
+                onChange={(e) => setBoardTheme(e.target.value)}
               >
-                <option value="green">Tournament Green</option>
-                <option value="walnut">Walnut</option>
-                <option value="slate">Slate</option>
+                <optgroup label="Built-in">
+                  {BUILTIN_BOARDS.map((b) => (
+                    <option key={b.id} value={b.id}>{b.label}</option>
+                  ))}
+                </optgroup>
+                <optgroup label="Lichess Boards">
+                  {LICHESS_BOARDS.map((b) => (
+                    <option key={b.id} value={b.id}>{b.label}</option>
+                  ))}
+                </optgroup>
               </select>
             </div>
 
-            <div className="field-row" style={{ justifyContent: "flex-end" }}>
-              <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", paddingBottom: 7 }}>
-                <input
-                  type="checkbox"
-                  checked={soundEnabled}
-                  onChange={(e) => setSoundEnabled(e.target.checked)}
-                />
-                <span>Enable move & review sounds</span>
-              </label>
+            <div className="field-row">
+              <label className="field-label">Piece Set</label>
+              <select
+                className="select"
+                value={pieceSet}
+                onChange={(e) => setPieceSet(e.target.value)}
+              >
+                {LICHESS_PIECE_SETS.map((id) => (
+                  <option key={id} value={id}>{formatPieceSetLabel(id)}</option>
+                ))}
+              </select>
             </div>
           </div>
+
+          {boardTheme === "custom" && (
+            <div
+              style={{
+                background: "#1f1e1b",
+                border: "1px solid var(--border)",
+                borderRadius: 4,
+                padding: "9px 12px",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 16, flexWrap: "wrap" }}>
+                <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+                  <input
+                    type="color"
+                    value={boardLightColor}
+                    onChange={(e) => setBoardLightColor(e.target.value)}
+                    style={{ width: 26, height: 24, padding: 0, border: "none", background: "transparent", cursor: "pointer" }}
+                  />
+                  <span>Light</span>
+                  <code style={{ fontSize: 11, color: "var(--text-muted)" }}>{boardLightColor}</code>
+                </label>
+                <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+                  <input
+                    type="color"
+                    value={boardDarkColor}
+                    onChange={(e) => setBoardDarkColor(e.target.value)}
+                    style={{ width: 26, height: 24, padding: 0, border: "none", background: "transparent", cursor: "pointer" }}
+                  />
+                  <span>Dark</span>
+                  <code style={{ fontSize: 11, color: "var(--text-muted)" }}>{boardDarkColor}</code>
+                </label>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <span style={{ fontSize: 11, color: "var(--text-muted)" }}>Lichess presets:</span>
+                {LICHESS_COLOR_PRESETS.map((p) => (
+                  <button
+                    key={p.label}
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ padding: "2px 6px", fontSize: 11, gap: 4 }}
+                    onClick={() => {
+                      setBoardLightColor(p.light);
+                      setBoardDarkColor(p.dark);
+                    }}
+                  >
+                    <span
+                      style={{
+                        display: "inline-flex",
+                        width: 14,
+                        height: 10,
+                        borderRadius: 2,
+                        overflow: "hidden",
+                        border: "1px solid rgba(255,255,255,0.2)",
+                      }}
+                    >
+                      <span style={{ flex: 1, background: p.light }} />
+                      <span style={{ flex: 1, background: p.dark }} />
+                    </span>
+                    {p.label.replace("Lichess ", "")}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: 12.5 }}>
+            <input
+              type="checkbox"
+              checked={soundEnabled}
+              onChange={(e) => setSoundEnabled(e.target.checked)}
+            />
+            <span>Enable move & review sounds</span>
+          </label>
 
           <div className="field-row">
             <label className="field-label">My Usernames (comma-separated, for Insights & auto-flip)</label>
